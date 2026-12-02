@@ -1,5 +1,6 @@
 #include "common.h"
 #include "messages.h"
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -9,9 +10,9 @@ constexpr int DISCOVERY_PORT_DEFAULT = 9999;
 enum scheduler_algorithm { FIFO, PRIORITY };
 
 struct scheduler_args {
-  int port;
+  in_port_t port;
   enum scheduler_algorithm alg;
-  int discovery_port;
+  in_port_t discovery_port;
 };
 
 struct scheduler_args parse_cli(int argc, char **argv) {
@@ -48,7 +49,7 @@ struct scheduler_args parse_cli(int argc, char **argv) {
     }
   }
 
-  struct scheduler_args retval = {port, alg, dport};
+  struct scheduler_args retval = {htons(port), alg, htons(dport)};
 
   return retval;
 }
@@ -64,6 +65,7 @@ void print_startup_header(struct scheduler_args args) {
 
 struct sched_state {
   int discovery_socket;
+  in_port_t port;
 };
 
 void init_discovery_socket(struct sched_state *st) {
@@ -83,17 +85,33 @@ void init_discovery_socket(struct sched_state *st) {
 
 void handle_discovery_messages(struct sched_state *st) {
   uint8_t *buf = malloc(1024);
-  struct sockaddr addr = {};
-  socklen_t address_len = 0;
+  struct sockaddr_in addr = {};
+  socklen_t address_len = sizeof addr;
   printf("listening for messages\n");
-  auto message_len =
-      recvfrom(st->discovery_socket, buf, 1024, 0, &addr, &address_len);
+  auto message_len = recvfrom(st->discovery_socket, buf, 1024, 0,
+                              (struct sockaddr *)&addr, &address_len);
+
+  printf("address_len %d\n", address_len);
+  if (message_len == -1) {
+    perror(NULL);
+    return;
+  }
 
   auto message_type = buf[0];
+  uint8_t id = buf[1];
   if (message_type != DISCOVERY_REQUEST) {
     die("bad message type");
   }
-  printf("received discovery message\n");
+
+  printf("received discovery message from %s %d\n", inet_ntoa(addr.sin_addr),
+         ntohs(addr.sin_port));
+
+  buf[0] = DISCOVERY_RESPONSE;
+  buf[1] = id;
+  memcpy(buf + 2, &(st->port), sizeof st->port);
+
+  sendto(st->discovery_socket, buf, 1024, 0, (struct sockaddr *)&addr,
+         sizeof addr);
 }
 
 int main(int argc, char **argv) {
@@ -102,6 +120,7 @@ int main(int argc, char **argv) {
   print_startup_header(args);
 
   struct sched_state state = {};
+  state.port = args.port;
   init_discovery_socket(&state);
 
   while (true) {

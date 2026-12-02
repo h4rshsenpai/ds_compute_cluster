@@ -13,8 +13,8 @@ struct DiscoveryRequest {
 };
 
 struct DiscoveryResponse {
-  in_addr_t ip_address;
-  in_port_t port;
+  uint8_t id;
+  in_port_t scheduler_port;
 };
 
 struct LoginRequest {
