@@ -37,3 +37,15 @@ struct JobEvent {
   const char *failure_reason;
   const char *logs;
 };
+
+struct WorkerInfo {
+  int worker_id;
+  enum WorkerState worker_state;
+  int free_cores;
+  int total_cores;
+  int free_ram;
+  int total_ram;
+  int free_gpu;
+  uint32_t n_running_jobs;
+  int *running_job_ids;
+};

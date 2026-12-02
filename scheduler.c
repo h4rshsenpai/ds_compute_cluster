@@ -68,6 +68,7 @@ void print_startup_header(struct scheduler_args args) {
          args.discovery_port);
   printf("[SCHEDULER] Listening for incoming connections...");
 }
+
 void init_discovery_socket(struct sched_state *st) {
   st->discovery_socket = socket(PF_INET, SOCK_DGRAM, 0);
   if (st->discovery_socket == -1) {
