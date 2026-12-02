@@ -1,9 +1,12 @@
-#include "common.c"
+#include "common.h"
+#include "messages.h"
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
 
 constexpr int DISCOVERY_PORT_DEFAULT = 9999;
+
+enum scheduler_algorithm { FIFO, PRIORITY };
 
 struct scheduler_args {
   int port;
@@ -78,6 +81,21 @@ void init_discovery_socket(struct sched_state *st) {
   // bind(st->discovery_socket, const struct sockaddr *, socklen_t)
 }
 
+void handle_discovery_messages(struct sched_state *st) {
+  uint8_t *buf = malloc(1024);
+  struct sockaddr addr = {};
+  socklen_t address_len = 0;
+  printf("listening for messages\n");
+  auto message_len =
+      recvfrom(st->discovery_socket, buf, 1024, 0, &addr, &address_len);
+
+  auto message_type = buf[0];
+  if (message_type != DISCOVERY_REQUEST) {
+    die("bad message type");
+  }
+  printf("received discovery message\n");
+}
+
 int main(int argc, char **argv) {
   struct scheduler_args args = parse_cli(argc, argv);
 
@@ -85,4 +103,8 @@ int main(int argc, char **argv) {
 
   struct sched_state state = {};
   init_discovery_socket(&state);
+
+  while (true) {
+    handle_discovery_messages(&state);
+  }
 }
