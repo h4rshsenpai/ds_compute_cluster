@@ -8,12 +8,14 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 constexpr int DISCOVERY_PORT_DEFAULT = 9999;
 constexpr int MAX_CLIENTS = 64;
 constexpr int MAX_JOBS = 64;
 constexpr int MAX_WORKERS = 64;
+constexpr uint64_t PRIORITY_AGE_INTERVAL_MS = 10000;
 
 enum scheduler_algorithm { FIFO, PRIORITY };
 
@@ -32,6 +34,8 @@ struct sched_state {
   int discovery_socket;
   in_port_t port;
   int sched_socket;
+  enum scheduler_algorithm alg;
+  uint64_t last_priority_age_ms;
 
   int client_sockets[MAX_CLIENTS];
   char *client_usernames[MAX_CLIENTS];
@@ -45,6 +49,12 @@ struct sched_state {
   struct worker_slot workers[MAX_WORKERS];
   int worker_count;
 };
+
+static uint64_t monotonic_ms(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
 
 struct scheduler_args parse_cli(int argc, char **argv) {
   if (!(argc == 3 || argc == 5)) {
@@ -289,6 +299,9 @@ static void handle_submit_job(struct sched_state *st, int client_socket,
   size_t off = 0;
   char *file_path = get_str(data, &off);
   int priority = get_u32(data, &off);
+  if (priority < 1) {
+    priority = 1;
+  }
   int cores = get_u32(data, &off);
   int ram = get_u32(data, &off);
   int max_time = get_u32(data, &off);
@@ -324,6 +337,7 @@ static void handle_submit_job(struct sched_state *st, int client_socket,
         .executable_data = executable_data,
         .owner_username =
             owner_username ? copy_string(owner_username) : NULL,
+        .enqueue_time_ms = monotonic_ms(),
     };
   } else {
     free(file_path);
@@ -372,6 +386,81 @@ static bool worker_fits(const struct WorkerInfo *w, const struct Job *job) {
          w->free_ram >= job->ram && w->free_gpu >= job->gpu;
 }
 
+static bool job_has_fit(struct sched_state *st, const struct Job *job) {
+  for (int i = 0; i < st->worker_count; i++) {
+    if (worker_fits(&st->workers[i].info, job)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static struct Job *fifo_next_job(struct sched_state *st) {
+  for (int i = 0; i < st->job_count; i++) {
+    struct Job *job = &st->jobs[i];
+    if (job->state == QUEUED) {
+      return job_has_fit(st, job) ? job : NULL;
+    }
+  }
+  return NULL;
+}
+
+static struct Job *priority_next_job(struct sched_state *st) {
+  struct Job *best = NULL;
+  for (int i = 0; i < st->job_count; i++) {
+    struct Job *job = &st->jobs[i];
+    if (job->state != QUEUED || !job_has_fit(st, job)) {
+      continue;
+    }
+    if (!best || job->priority < best->priority ||
+        (job->priority == best->priority &&
+         (job->enqueue_time_ms < best->enqueue_time_ms ||
+          (job->enqueue_time_ms == best->enqueue_time_ms &&
+           job->job_id < best->job_id)))) {
+      best = job;
+    }
+  }
+  return best;
+}
+
+static void age_queued_jobs(struct sched_state *st) {
+  uint64_t now = monotonic_ms();
+  uint64_t elapsed = now - st->last_priority_age_ms;
+  if (elapsed < PRIORITY_AGE_INTERVAL_MS) {
+    return;
+  }
+
+  uint64_t steps = elapsed / PRIORITY_AGE_INTERVAL_MS;
+  for (int i = 0; i < st->job_count; i++) {
+    struct Job *job = &st->jobs[i];
+    if (job->state != QUEUED || job->priority <= 1) {
+      continue;
+    }
+    if (steps >= (uint64_t)(job->priority - 1)) {
+      job->priority = 1;
+    } else {
+      job->priority -= (int)steps;
+    }
+  }
+  st->last_priority_age_ms += steps * PRIORITY_AGE_INTERVAL_MS;
+}
+
+static struct timeval priority_age_timeout(struct sched_state *st) {
+  uint64_t elapsed = monotonic_ms() - st->last_priority_age_ms;
+  uint64_t remaining = elapsed >= PRIORITY_AGE_INTERVAL_MS
+                           ? 0
+                           : PRIORITY_AGE_INTERVAL_MS - elapsed;
+  return (struct timeval){
+      .tv_sec = remaining / 1000,
+      .tv_usec = (remaining % 1000) * 1000,
+  };
+}
+
+static struct Job *next_scheduled_job(struct sched_state *st) {
+  age_queued_jobs(st);
+  return st->alg == PRIORITY ? priority_next_job(st) : fifo_next_job(st);
+}
+
 // payload: state, job_id, priority, cores, ram, max_time, gpu, executable_path,
 // executable_size, executable_data
 static bool send_start_job(int worker_socket, const struct Job *job) {
@@ -393,27 +482,21 @@ static bool send_start_job(int worker_socket, const struct Job *job) {
   return sent;
 }
 
-// FIFO pass: send each queued job to the first alive worker it fits on
-static void schedule_jobs(struct sched_state *st) {
-  for (int j = 0; j < st->job_count; j++) {
-    struct Job *job = &st->jobs[j];
-    if (job->state != QUEUED) {
+static bool push_job_to_worker(struct sched_state *st, struct Job *job) {
+  for (int i = 0; i < st->worker_count; i++) {
+    struct worker_slot *w = &st->workers[i];
+    if (!worker_fits(&w->info, job) || !send_start_job(w->socket, job)) {
       continue;
     }
-    for (int i = 0; i < st->worker_count; i++) {
-      struct worker_slot *w = &st->workers[i];
-      if (!worker_fits(&w->info, job) || !send_start_job(w->socket, job)) {
-        continue;
-      }
-      job->state = RUNNING;
-      st->job_worker_ids[j] = w->info.worker_id;
-      w->info.free_cores -= job->cores;
-      w->info.free_ram -= job->ram;
-      w->info.free_gpu -= job->gpu;
-      printf("sent job %d to worker %d\n", job->job_id, w->info.worker_id);
-      break;
-    }
+    job->state = RUNNING;
+    st->job_worker_ids[job - st->jobs] = w->info.worker_id;
+    w->info.free_cores -= job->cores;
+    w->info.free_ram -= job->ram;
+    w->info.free_gpu -= job->gpu;
+    printf("sent job %d to worker %d\n", job->job_id, w->info.worker_id);
+    return true;
   }
+  return false;
 }
 
 // give a job's cores/ram/gpu back to the worker it ran on
@@ -642,7 +725,8 @@ static void run_event_loop(struct sched_state *st) {
       }
     }
 
-    if (select(max_fd + 1, &fds, NULL, NULL, NULL) == -1) {
+    struct timeval timeout = priority_age_timeout(st);
+    if (select(max_fd + 1, &fds, NULL, NULL, &timeout) == -1) {
       if (errno == EINTR) {
         continue;
       }
@@ -686,7 +770,12 @@ static void run_event_loop(struct sched_state *st) {
       i++;
     }
 
-    schedule_jobs(st);
+    struct Job *job;
+    while ((job = next_scheduled_job(st)) != NULL) {
+      if (!push_job_to_worker(st, job)) {
+        break;
+      }
+    }
   }
 
   for (int i = 0; i < st->client_count; i++) {
@@ -704,6 +793,8 @@ int main(int argc, char **argv) {
 
   struct sched_state state = {};
   state.port = args.port;
+  state.alg = args.alg;
+  state.last_priority_age_ms = monotonic_ms();
   state.next_job_id = 1;
   init_discovery_socket(&state);
   init_scheduler_socket(&state);

@@ -31,6 +31,7 @@ struct Job {
   uint32_t executable_size;
   const uint8_t *executable_data;
   const char *owner_username;
+  uint64_t enqueue_time_ms;
 };
 
 struct JobEvent {
