@@ -6,7 +6,21 @@
 #include <string.h>
 #include <sys/socket.h>
 
-void attempt_discovery(in_port_t port) {
+struct ClientArgs {
+  in_addr_t scheduler_ip;
+  in_port_t scheduler_port;
+  char *username;
+  in_port_t discovery_port;
+};
+
+struct ClientState {
+  char *username;
+  in_addr_t scheduler_addr;
+  in_port_t scheduler_port;
+  in_port_t discovery_port;
+};
+
+bool attempt_discovery(struct ClientState *st) {
   auto sock = socket(AF_INET, SOCK_DGRAM, 0);
   int on = 1;
   setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
@@ -16,7 +30,7 @@ void attempt_discovery(in_port_t port) {
 
   struct sockaddr_in addr = {};
   addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
+  addr.sin_port = st->discovery_port;
   addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
   auto ret = sendto(sock, buf, 1024, 0, (struct sockaddr *)&addr, sizeof addr);
   if (ret == -1) {
@@ -40,7 +54,7 @@ void attempt_discovery(in_port_t port) {
 
   if (buf[0] != DISCOVERY_RESPONSE || buf[1] != 42) {
     printf("bad discovery ack\n");
-    return;
+    return false;
   }
 
   in_port_t scheduler_port = 0;
@@ -49,6 +63,29 @@ void attempt_discovery(in_port_t port) {
   printf("received discovery ack from %s %d\n",
          inet_ntoa(sched_address.sin_addr), ntohs(sched_address.sin_port));
   printf("discovered scheduler port at %d\n", ntohs(scheduler_port));
+
+  st->scheduler_addr = sched_address.sin_addr.s_addr;
+  st->scheduler_port = sched_address.sin_port;
+  return true;
 }
 
-int main(int argc, char **argv) { attempt_discovery(9999); }
+void parse_cli_args(int argc, char **argv, struct ClientState *st) {
+  // TODO
+  st->username = "test";
+  st->scheduler_addr = inet_addr("10.0.0.1");
+  st->scheduler_port = htons(4242);
+  st->discovery_port = htons(9999);
+}
+
+void login() {}
+
+int main(int argc, char **argv) {
+  struct ClientState state = {};
+
+  parse_cli_args(argc, argv, &state);
+
+  auto ret = attempt_discovery(&state);
+  if (!ret) {
+    die("discovery failed");
+  }
+}
