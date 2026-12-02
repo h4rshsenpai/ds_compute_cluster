@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "common.h"
 #include "messages.h"
 #include <arpa/inet.h>
@@ -10,6 +11,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/sysinfo.h>
 
 constexpr int DISCOVERY_PORT_DEFAULT = 9999;
 constexpr int MAX_CLIENTS = 64;
