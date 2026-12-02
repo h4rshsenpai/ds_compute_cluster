@@ -40,11 +40,11 @@ struct JobEvent {
   const char *logs;
 };
 
-enum WorkerState { WORKER_ALIVE, WORKER_SUSPECTED, WORKER_DEAD, WORKER_DRAINING };
+enum WorkerStatus { WORKER_ALIVE, WORKER_SUSPECTED, WORKER_DEAD, WORKER_DRAINING };
 
 struct WorkerInfo {
   int worker_id;
-  enum WorkerState worker_state;
+  enum WorkerStatus worker_status;
   int free_cores;
   int total_cores;
   int free_ram;

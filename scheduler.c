@@ -11,6 +11,7 @@
 constexpr int DISCOVERY_PORT_DEFAULT = 9999;
 constexpr int MAX_CLIENTS = 64;
 constexpr int MAX_JOBS = 64;
+constexpr int MAX_WORKERS = 64;
 
 enum scheduler_algorithm { FIFO, PRIORITY };
 
@@ -18,6 +19,11 @@ struct scheduler_args {
   in_port_t port;
   enum scheduler_algorithm alg;
   in_port_t discovery_port;
+};
+
+struct worker_slot {
+  int socket;
+  struct WorkerInfo info;
 };
 
 struct sched_state {
@@ -28,8 +34,13 @@ struct sched_state {
   int client_sockets[MAX_CLIENTS];
   int client_count;
   struct Job jobs[MAX_JOBS];
+  int job_worker_ids[MAX_JOBS]; // worker each job ran on, 0 if never sent
   int job_count;
   int next_job_id;
+
+  // workers are never removed, only marked WORKER_DEAD
+  struct worker_slot workers[MAX_WORKERS];
+  int worker_count;
 };
 
 struct scheduler_args parse_cli(int argc, char **argv) {
@@ -156,6 +167,8 @@ bool init_scheduler_socket(struct sched_state *st) {
 
 /* ---------------- client messages ---------------- */
 
+static void schedule_jobs(struct sched_state *st);
+
 static void handle_login_request(int client_socket, const struct Message *m) {
   size_t off = 0;
   char *username = get_str(m->data, &off);
@@ -207,6 +220,7 @@ static void handle_submit_job(struct sched_state *st, int client_socket,
   off = 0;
   put_u32(response, &off, job_id);
   send_message(client_socket, SUBMIT_JOB_RESPONSE, response, off);
+  schedule_jobs(st);
 }
 
 static struct Job *find_job(struct sched_state *st, int job_id) {
@@ -216,6 +230,151 @@ static struct Job *find_job(struct sched_state *st, int job_id) {
     }
   }
   return NULL;
+}
+
+/* ---------------- worker messages ---------------- */
+
+static struct worker_slot *find_worker(struct sched_state *st, int worker_id) {
+  for (int i = 0; i < st->worker_count; i++) {
+    if (st->workers[i].info.worker_id == worker_id) {
+      return &st->workers[i];
+    }
+  }
+  return NULL;
+}
+
+static struct worker_slot *find_worker_by_socket(struct sched_state *st,
+                                                 int sock) {
+  for (int i = 0; i < st->worker_count; i++) {
+    if (st->workers[i].socket == sock &&
+        st->workers[i].info.worker_status != WORKER_DEAD) {
+      return &st->workers[i];
+    }
+  }
+  return NULL;
+}
+
+static bool worker_fits(const struct WorkerInfo *w, const struct Job *job) {
+  return w->worker_status == WORKER_ALIVE && w->free_cores >= job->cores &&
+         w->free_ram >= job->ram && w->free_gpu >= job->gpu;
+}
+
+// payload: state, job_id, priority, cores, ram, max_time, gpu, executable_path
+static bool send_start_job(int worker_socket, const struct Job *job) {
+  uint8_t buf[4096];
+  size_t off = 0;
+  put_u32(buf, &off, job->state);
+  put_u32(buf, &off, job->job_id);
+  put_u32(buf, &off, job->priority);
+  put_u32(buf, &off, job->cores);
+  put_u32(buf, &off, job->ram);
+  put_u32(buf, &off, job->max_time);
+  put_u32(buf, &off, job->gpu);
+  put_str(buf, &off, job->executable_path);
+  return send_message(worker_socket, WORKER_START_JOB, buf, off);
+}
+
+// FIFO pass: send each queued job to the first alive worker it fits on
+static void schedule_jobs(struct sched_state *st) {
+  for (int j = 0; j < st->job_count; j++) {
+    struct Job *job = &st->jobs[j];
+    if (job->state != QUEUED) {
+      continue;
+    }
+    for (int i = 0; i < st->worker_count; i++) {
+      struct worker_slot *w = &st->workers[i];
+      if (!worker_fits(&w->info, job) || !send_start_job(w->socket, job)) {
+        continue;
+      }
+      job->state = RUNNING;
+      st->job_worker_ids[j] = w->info.worker_id;
+      w->info.free_cores -= job->cores;
+      w->info.free_ram -= job->ram;
+      w->info.free_gpu -= job->gpu;
+      printf("sent job %d to worker %d\n", job->job_id, w->info.worker_id);
+      break;
+    }
+  }
+}
+
+// give a job's cores/ram/gpu back to the worker it ran on
+static void release_job(struct sched_state *st, struct Job *job) {
+  struct worker_slot *w = find_worker(st, st->job_worker_ids[job - st->jobs]);
+  if (w) {
+    w->info.free_cores += job->cores;
+    w->info.free_ram += job->ram;
+    w->info.free_gpu += job->gpu;
+  }
+}
+
+// payload: cores, ram, gpu
+static void handle_worker_register(struct sched_state *st, int sock,
+                                   const struct Message *m) {
+  size_t off = 0;
+  int cores = get_u32(m->data, &off);
+  int ram = get_u32(m->data, &off);
+  int gpu = get_u32(m->data, &off);
+
+  int worker_id = 0;
+  if (st->worker_count < MAX_WORKERS) {
+    worker_id = st->worker_count + 1;
+    st->workers[st->worker_count++] = (struct worker_slot){
+        .socket = sock,
+        .info = {.worker_id = worker_id,
+                 .worker_status = WORKER_ALIVE,
+                 .free_cores = cores,
+                 .total_cores = cores,
+                 .free_ram = ram,
+                 .total_ram = ram,
+                 .free_gpu = gpu},
+    };
+    printf("worker %d registered (cores %d, ram %d, gpu %d)\n", worker_id,
+           cores, ram, gpu);
+  }
+
+  uint8_t response[4];
+  off = 0;
+  put_u32(response, &off, worker_id);
+  send_message(sock, WORKER_REGISTER_RESPONSE, response, off);
+  schedule_jobs(st);
+}
+
+// payload: job_id, state, ram, page_fault_count, cpu_time, failure_reason, logs
+static void handle_worker_job_event(struct sched_state *st,
+                                    const struct Message *m) {
+  size_t off = 0;
+  int job_id = get_u32(m->data, &off);
+  enum JobState state = get_u32(m->data, &off);
+  (void)get_u32(m->data, &off); // ram
+  (void)get_u32(m->data, &off); // page faults
+  (void)get_u32(m->data, &off); // cpu time
+  char *failure_reason = get_str(m->data, &off);
+  char *logs = get_str(m->data, &off);
+
+  printf("job %d is now %d %s\n", job_id, state, failure_reason);
+  struct Job *job = find_job(st, job_id);
+  if (job && job->state == RUNNING) {
+    job->state = state;
+    if (state != RUNNING) {
+      release_job(st, job);
+      schedule_jobs(st);
+    }
+  }
+  free(failure_reason);
+  free(logs);
+}
+
+// worker connection dropped: its running jobs are lost
+static void handle_worker_disconnect(struct sched_state *st,
+                                     struct worker_slot *w) {
+  printf("worker %d disconnected\n", w->info.worker_id);
+  w->info.worker_status = WORKER_DEAD;
+  for (int j = 0; j < st->job_count; j++) {
+    if (st->job_worker_ids[j] == w->info.worker_id &&
+        st->jobs[j].state == RUNNING) {
+      st->jobs[j].state = LOST;
+    }
+  }
 }
 
 static void handle_status_request(struct sched_state *st, int client_socket,
@@ -229,7 +388,7 @@ static void handle_status_request(struct sched_state *st, int client_socket,
   uint8_t response[64];
   off = 0;
   put_u32(response, &off, state);
-  put_u32(response, &off, 0);
+  put_u32(response, &off, job ? st->job_worker_ids[job - st->jobs] : 0);
   put_u32(response, &off, job_id);
   put_u32(response, &off, state);
   put_u32(response, &off, 0);
@@ -302,6 +461,14 @@ static void handle_client_message(struct sched_state *st, int client_socket,
   case CLIENT_HEARTBEAT:
     send_message(client_socket, CLIENT_HEARTBEAT, NULL, 0);
     break;
+  // workers share the listening socket; they identify themselves by
+  // sending WORKER_REGISTER first
+  case WORKER_REGISTER:
+    handle_worker_register(st, client_socket, m);
+    break;
+  case WORKER_JOB_EVENT:
+    handle_worker_job_event(st, m);
+    break;
   default:
     printf("unexpected message type %d from client\n", m->type);
     break;
@@ -368,7 +535,12 @@ static void run_event_loop(struct sched_state *st) {
 
       struct Message m;
       if (!recv_message(client_socket, &m)) {
-        printf("client disconnected\n");
+        struct worker_slot *w = find_worker_by_socket(st, client_socket);
+        if (w) {
+          handle_worker_disconnect(st, w);
+        } else {
+          printf("client disconnected\n");
+        }
         close(client_socket);
         st->client_sockets[i] = st->client_sockets[--st->client_count];
         continue;

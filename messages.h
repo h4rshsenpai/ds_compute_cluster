@@ -153,6 +153,7 @@ struct WorkerStartJob {
   struct Job job;
 };
 
+
 // worker -> scheduler, sent on job state changes (started, exited, killed, ...)
 struct WorkerJobEvent {
   struct JobEvent event;
