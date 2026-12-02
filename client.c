@@ -66,7 +66,7 @@ bool attempt_discovery(struct ClientState *st) {
   printf("discovered scheduler port at %d\n", ntohs(scheduler_port));
 
   st->scheduler_addr = sched_address.sin_addr.s_addr;
-  st->scheduler_port = sched_address.sin_port;
+  st->scheduler_port = scheduler_port;
   return true;
 }
 
@@ -110,4 +110,9 @@ int main(int argc, char **argv) {
   if (!ret) {
     die("discovery failed");
   }
+
+  if (!init_sched_sock(&state)) {
+    die("failed to connect to scheduler\n");
+  }
+  printf("connected to scheduler\n");
 }

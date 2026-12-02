@@ -130,6 +130,11 @@ bool init_scheduler_socket(struct sched_state *st) {
     perror(NULL);
     return false;
   }
+  ret = listen(sock, 1024);
+  if (ret == -1) {
+    perror(NULL);
+    return false;
+  }
   st->sched_socket = sock;
   printf("connected scheduler tcp listener\n");
   return true;
