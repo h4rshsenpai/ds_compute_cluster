@@ -15,6 +15,12 @@ struct scheduler_args {
   in_port_t discovery_port;
 };
 
+struct sched_state {
+  int discovery_socket;
+  in_port_t port;
+  int sched_socket;
+};
+
 struct scheduler_args parse_cli(int argc, char **argv) {
   if (!(argc == 3 || argc == 5)) {
     die("[SCHEDULER] bad cli syntax expected `./scheduler <port> "
@@ -62,12 +68,6 @@ void print_startup_header(struct scheduler_args args) {
          args.discovery_port);
   printf("[SCHEDULER] Listening for incoming connections...");
 }
-
-struct sched_state {
-  int discovery_socket;
-  in_port_t port;
-};
-
 void init_discovery_socket(struct sched_state *st) {
   st->discovery_socket = socket(PF_INET, SOCK_DGRAM, 0);
   if (st->discovery_socket == -1) {
@@ -114,6 +114,27 @@ void handle_discovery_messages(struct sched_state *st) {
          sizeof addr);
 }
 
+bool init_scheduler_socket(struct sched_state *st) {
+  int sock = socket(AF_INET, SOCK_STREAM, 0);
+  if (sock == -1) {
+    perror(NULL);
+    return false;
+  }
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = INADDR_ANY;
+  addr.sin_port = st->port;
+  // int ret = connect(sock, (struct sockaddr *)&addr, sizeof addr);
+  int ret = bind(sock, (struct sockaddr *)&addr, sizeof addr);
+  if (ret == -1) {
+    perror(NULL);
+    return false;
+  }
+  st->sched_socket = sock;
+  printf("connected scheduler tcp listener\n");
+  return true;
+}
+
 int main(int argc, char **argv) {
   struct scheduler_args args = parse_cli(argc, argv);
 
@@ -122,6 +143,7 @@ int main(int argc, char **argv) {
   struct sched_state state = {};
   state.port = args.port;
   init_discovery_socket(&state);
+  init_scheduler_socket(&state);
 
   while (true) {
     handle_discovery_messages(&state);

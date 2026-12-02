@@ -18,6 +18,7 @@ struct ClientState {
   in_addr_t scheduler_addr;
   in_port_t scheduler_port;
   in_port_t discovery_port;
+  int scheduler_socket;
 };
 
 bool attempt_discovery(struct ClientState *st) {
@@ -77,7 +78,28 @@ void parse_cli_args(int argc, char **argv, struct ClientState *st) {
   st->discovery_port = htons(9999);
 }
 
-void login() {}
+void login(struct ClientState *st) {}
+
+bool init_sched_sock(struct ClientState *st) {
+  int sock = socket(AF_INET, SOCK_STREAM, 0);
+  if (sock == -1) {
+    perror(NULL);
+    return false;
+  }
+
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = st->scheduler_addr;
+  addr.sin_port = st->scheduler_port;
+
+  int ret = connect(sock, (struct sockaddr *)&addr, sizeof addr);
+  if (ret == -1) {
+    perror(NULL);
+    return false;
+  }
+  st->scheduler_socket = sock;
+  return true;
+}
 
 int main(int argc, char **argv) {
   struct ClientState state = {};
