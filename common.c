@@ -1,6 +1,7 @@
 #include "common.h"
 #include "messages.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <string.h>
 #include <sys/socket.h>
 
@@ -21,9 +22,21 @@ bool send_message(int sock, uint8_t type, const uint8_t *payload,
   if (len > 0) {
     memcpy(buf + off, payload, len);
   }
-  ssize_t n = send(sock, buf, total, 0);
+  size_t sent = 0;
+  while (sent < total) {
+    ssize_t n = send(sock, buf + sent, total - sent, 0);
+    if (n > 0) {
+      sent += (size_t)n;
+      continue;
+    }
+    if (n == -1 && errno == EINTR) {
+      continue;
+    }
+    free(buf);
+    return false;
+  }
   free(buf);
-  return n == (ssize_t)total;
+  return true;
 }
 
 bool recv_message(int sock, struct Message *msg) {
@@ -73,6 +86,14 @@ void put_str(uint8_t *buf, size_t *off, const char *s) {
   *off += len;
 }
 
+void put_bytes(uint8_t *buf, size_t *off, const void *data, uint32_t len) {
+  put_u32(buf, off, len);
+  if (len > 0) {
+    memcpy(buf + *off, data, len);
+  }
+  *off += len;
+}
+
 /* ---------------- decoding ---------------- */
 
 uint8_t get_u8(const uint8_t *buf, size_t *off) {
@@ -95,4 +116,11 @@ char *get_str(const uint8_t *buf, size_t *off) {
   s[len] = '\0';
   *off += len;
   return s;
+}
+
+const uint8_t *get_bytes(const uint8_t *buf, size_t *off, uint32_t *len) {
+  *len = get_u32(buf, off);
+  const uint8_t *data = buf + *off;
+  *off += *len;
+  return data;
 }

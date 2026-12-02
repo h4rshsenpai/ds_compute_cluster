@@ -3,11 +3,18 @@
 #include "log.h"
 #include "messages.h"
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#else
 #include <sys/sysinfo.h>
+#endif
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -64,10 +71,18 @@ static void parse_cli_args(int argc, char **argv, struct WorkerState *w) {
   (void)argv;
   w->discovery_port = htons(9999);
 
+  w->cores = sysconf(_SC_NPROCESSORS_ONLN);
+#ifdef __APPLE__
+  uint64_t total_ram = 0;
+  size_t total_ram_size = sizeof total_ram;
+  if (sysctlbyname("hw.memsize", &total_ram, &total_ram_size, NULL, 0) == 0) {
+    w->ram = total_ram / (1024 * 1024);
+  }
+#else
   struct sysinfo si;
   sysinfo(&si);
-  w->cores = sysconf(_SC_NPROCESSORS_ONLN);
   w->ram = (uint64_t)si.totalram * si.mem_unit / (1024 * 1024);
+#endif
   w->gpu = 0;
 }
 
@@ -203,7 +218,57 @@ static bool register_with_scheduler(struct WorkerState *w) {
   return true;
 }
 
-// payload: state, job_id, priority, cores, ram, max_time, gpu, executable_path
+static bool stage_executable(const char *file_path, const uint8_t *data,
+                             size_t size, char *staging_dir,
+                             char *staged_path, size_t staged_path_cap) {
+  if (mkdtemp(staging_dir) == NULL) {
+    return false;
+  }
+
+  const char *name = strrchr(file_path, '/');
+  name = name ? name + 1 : file_path;
+  int path_len =
+      snprintf(staged_path, staged_path_cap, "%s/%s", staging_dir, name);
+  if (name[0] == '\0' || path_len < 0 || (size_t)path_len >= staged_path_cap) {
+    rmdir(staging_dir);
+    return false;
+  }
+
+  int fd = open(staged_path, O_WRONLY | O_CREAT | O_EXCL, 0755);
+  if (fd == -1) {
+    rmdir(staging_dir);
+    return false;
+  }
+
+  size_t off = 0;
+  while (off < size) {
+    ssize_t n = write(fd, data + off, size - off);
+    if (n > 0) {
+      off += (size_t)n;
+      continue;
+    }
+    if (n == -1 && errno == EINTR) {
+      continue;
+    }
+    close(fd);
+    unlink(staged_path);
+    rmdir(staging_dir);
+    return false;
+  }
+
+  bool ok = fchmod(fd, 0755) == 0;
+  if (close(fd) == -1) {
+    ok = false;
+  }
+  if (!ok) {
+    unlink(staged_path);
+    rmdir(staging_dir);
+  }
+  return ok;
+}
+
+// payload: state, job_id, priority, cores, ram, max_time, gpu, executable_path,
+// executable_size, executable_data
 static void handle_start_job(struct WorkerState *w, const struct Message *m) {
   const uint8_t *data = m->data;
   size_t off = 0;
@@ -216,13 +281,28 @@ static void handle_start_job(struct WorkerState *w, const struct Message *m) {
   spec.time_sec = get_u32(data, &off);
   spec.gpus = get_u32(data, &off);
   char *path = get_str(data, &off);
-  snprintf(spec.program, sizeof spec.program, "%s", path);
+  uint32_t executable_size;
+  const uint8_t *executable_data = get_bytes(data, &off, &executable_size);
+  char staging_dir[] = "/tmp/osn_job_XXXXXX";
+  char staged_path[JOB_PROGRAM_MAX];
+  if (off != m->data_len ||
+      !stage_executable(path, executable_data, executable_size, staging_dir,
+                        staged_path, sizeof staged_path)) {
+    free(path);
+    send_job_event(w, spec.job_id, FAILED, 0, 0, 0,
+                   "worker could not stage executable");
+    return;
+  }
   free(path);
-  // a path means a file to copy into the job dir; a bare name is a PATH command
-  spec.copy_binary = strchr(spec.program, '/') != NULL;
+
+  snprintf(spec.program, sizeof spec.program, "%s", staged_path);
+  spec.copy_binary = 1;
 
   printf("starting job %d: %s\n", spec.job_id, spec.program);
-  if (job_runner_start(&spec) == 0) {
+  int started = job_runner_start(&spec);
+  unlink(staged_path);
+  rmdir(staging_dir);
+  if (started == 0) {
     send_job_event(w, spec.job_id, RUNNING, 0, 0, 0, "");
   } else {
     send_job_event(w, spec.job_id, FAILED, 0, 0, 0,

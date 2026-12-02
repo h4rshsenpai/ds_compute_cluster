@@ -28,6 +28,8 @@ struct Job {
   int max_time;
   int gpu;
   const char *executable_path;
+  uint32_t executable_size;
+  const uint8_t *executable_data;
 };
 
 struct JobEvent {
@@ -61,6 +63,7 @@ struct WorkerInfo {
  *   u8   1 byte (bools, array counts)
  *   u32  4 bytes (ints, enums, ids)
  *   str  u32 length + bytes, no NUL
+ *   blob u32 length + raw bytes
  * All multi-byte values are in network byte order.
  */
 struct Message; // messages.h
@@ -76,8 +79,10 @@ void free_message(struct Message *msg);
 void put_u8(uint8_t *buf, size_t *off, uint8_t v);
 void put_u32(uint8_t *buf, size_t *off, uint32_t v);
 void put_str(uint8_t *buf, size_t *off, const char *s);
+void put_bytes(uint8_t *buf, size_t *off, const void *data, uint32_t len);
 uint8_t get_u8(const uint8_t *buf, size_t *off);
 uint32_t get_u32(const uint8_t *buf, size_t *off);
 char *get_str(const uint8_t *buf, size_t *off); // malloc'd, NUL-terminated
+const uint8_t *get_bytes(const uint8_t *buf, size_t *off, uint32_t *len);
 
 #endif

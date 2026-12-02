@@ -2,10 +2,12 @@
 #include "messages.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 constexpr int DISCOVERY_PORT_DEFAULT = 9999;
@@ -214,6 +216,49 @@ static void handle_nodes_request(struct sched_state *st, int client_socket) {
   free(response);
 }
 
+static bool load_executable(const char *path, uint8_t **data, uint32_t *len) {
+  *data = NULL;
+  *len = 0;
+
+  int fd = open(path, O_RDONLY);
+  if (fd == -1) {
+    return false;
+  }
+
+  struct stat info;
+  if (fstat(fd, &info) == -1 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
+      (uint64_t)info.st_size > UINT32_MAX) {
+    close(fd);
+    return false;
+  }
+
+  size_t size = (size_t)info.st_size;
+  uint8_t *contents = malloc(size == 0 ? 1 : size);
+  size_t off = 0;
+  while (off < size) {
+    size_t chunk = size - off;
+    if (chunk > 1024 * 1024) {
+      chunk = 1024 * 1024;
+    }
+    ssize_t n = read(fd, contents + off, chunk);
+    if (n > 0) {
+      off += (size_t)n;
+      continue;
+    }
+    if (n == -1 && errno == EINTR) {
+      continue;
+    }
+    free(contents);
+    close(fd);
+    return false;
+  }
+  close(fd);
+
+  *data = contents;
+  *len = (uint32_t)size;
+  return true;
+}
+
 static void handle_submit_job(struct sched_state *st, int client_socket,
                               const struct Message *m) {
   const uint8_t *data = m->data;
@@ -231,7 +276,13 @@ static void handle_submit_job(struct sched_state *st, int client_socket,
   }
 
   int job_id = 0;
-  if (st->job_count < MAX_JOBS) {
+  uint8_t *executable_data = NULL;
+  uint32_t executable_size = 0;
+  bool loaded = st->job_count < MAX_JOBS &&
+                load_executable(file_path, &executable_data, &executable_size);
+  uint64_t start_payload_size = 9 * sizeof(uint32_t) + strlen(file_path) +
+                                executable_size;
+  if (loaded && start_payload_size < UINT32_MAX) {
     job_id = st->next_job_id++;
     st->jobs[st->job_count++] = (struct Job){
         .state = QUEUED,
@@ -242,9 +293,12 @@ static void handle_submit_job(struct sched_state *st, int client_socket,
         .max_time = max_time,
         .gpu = gpu,
         .executable_path = file_path,
+        .executable_size = executable_size,
+        .executable_data = executable_data,
     };
   } else {
     free(file_path);
+    free(executable_data);
   }
 
   uint8_t response[4];
@@ -289,9 +343,12 @@ static bool worker_fits(const struct WorkerInfo *w, const struct Job *job) {
          w->free_ram >= job->ram && w->free_gpu >= job->gpu;
 }
 
-// payload: state, job_id, priority, cores, ram, max_time, gpu, executable_path
+// payload: state, job_id, priority, cores, ram, max_time, gpu, executable_path,
+// executable_size, executable_data
 static bool send_start_job(int worker_socket, const struct Job *job) {
-  uint8_t buf[4096];
+  size_t size = 9 * sizeof(uint32_t) + strlen(job->executable_path) +
+                job->executable_size;
+  uint8_t *buf = malloc(size);
   size_t off = 0;
   put_u32(buf, &off, job->state);
   put_u32(buf, &off, job->job_id);
@@ -301,7 +358,10 @@ static bool send_start_job(int worker_socket, const struct Job *job) {
   put_u32(buf, &off, job->max_time);
   put_u32(buf, &off, job->gpu);
   put_str(buf, &off, job->executable_path);
-  return send_message(worker_socket, WORKER_START_JOB, buf, off);
+  put_bytes(buf, &off, job->executable_data, job->executable_size);
+  bool sent = send_message(worker_socket, WORKER_START_JOB, buf, off);
+  free(buf);
+  return sent;
 }
 
 // FIFO pass: send each queued job to the first alive worker it fits on
