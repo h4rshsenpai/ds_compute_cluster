@@ -167,8 +167,6 @@ bool init_scheduler_socket(struct sched_state *st) {
 
 /* ---------------- client messages ---------------- */
 
-static void schedule_jobs(struct sched_state *st);
-
 static void handle_login_request(int client_socket, const struct Message *m) {
   size_t off = 0;
   char *username = get_str(m->data, &off);
@@ -178,9 +176,42 @@ static void handle_login_request(int client_socket, const struct Message *m) {
   send_message(client_socket, LOGIN_RESPONSE, &response, sizeof response);
 }
 
-static void handle_nodes_request(int client_socket) {
-  uint8_t response = 0;
-  send_message(client_socket, NODES_RESPONSE, &response, sizeof response);
+static void handle_nodes_request(struct sched_state *st, int client_socket) {
+  size_t response_cap =
+      1 + st->worker_count * (7 * sizeof(uint32_t) + sizeof(uint8_t)) +
+      (size_t)st->worker_count * st->job_count * sizeof(uint32_t);
+  uint8_t *response = malloc(response_cap);
+  size_t off = 0;
+  put_u8(response, &off, st->worker_count);
+
+  for (int i = 0; i < st->worker_count; i++) {
+    const struct WorkerInfo *w = &st->workers[i].info;
+    put_u32(response, &off, w->worker_id);
+    put_u32(response, &off, w->worker_status);
+    put_u32(response, &off, w->free_cores);
+    put_u32(response, &off, w->total_cores);
+    put_u32(response, &off, w->free_ram);
+    put_u32(response, &off, w->total_ram);
+    put_u32(response, &off, w->free_gpu);
+
+    int running_jobs = 0;
+    for (int j = 0; j < st->job_count; j++) {
+      if (st->jobs[j].state == RUNNING &&
+          st->job_worker_ids[j] == w->worker_id) {
+        running_jobs++;
+      }
+    }
+    put_u8(response, &off, running_jobs);
+    for (int j = 0; j < st->job_count; j++) {
+      if (st->jobs[j].state == RUNNING &&
+          st->job_worker_ids[j] == w->worker_id) {
+        put_u32(response, &off, st->jobs[j].job_id);
+      }
+    }
+  }
+
+  send_message(client_socket, NODES_RESPONSE, response, off);
+  free(response);
 }
 
 static void handle_submit_job(struct sched_state *st, int client_socket,
@@ -220,7 +251,6 @@ static void handle_submit_job(struct sched_state *st, int client_socket,
   off = 0;
   put_u32(response, &off, job_id);
   send_message(client_socket, SUBMIT_JOB_RESPONSE, response, off);
-  schedule_jobs(st);
 }
 
 static struct Job *find_job(struct sched_state *st, int job_id) {
@@ -336,7 +366,6 @@ static void handle_worker_register(struct sched_state *st, int sock,
   off = 0;
   put_u32(response, &off, worker_id);
   send_message(sock, WORKER_REGISTER_RESPONSE, response, off);
-  schedule_jobs(st);
 }
 
 // payload: job_id, state, ram, page_fault_count, cpu_time, failure_reason, logs
@@ -357,7 +386,6 @@ static void handle_worker_job_event(struct sched_state *st,
     job->state = state;
     if (state != RUNNING) {
       release_job(st, job);
-      schedule_jobs(st);
     }
   }
   free(failure_reason);
@@ -441,7 +469,7 @@ static void handle_client_message(struct sched_state *st, int client_socket,
     handle_login_request(client_socket, m);
     break;
   case NODES_REQUEST:
-    handle_nodes_request(client_socket);
+    handle_nodes_request(st, client_socket);
     break;
   case SUBMIT_JOB:
     handle_submit_job(st, client_socket, m);
@@ -548,6 +576,8 @@ static void run_event_loop(struct sched_state *st) {
       handle_client_message(st, client_socket, &m);
       i++;
     }
+
+    schedule_jobs(st);
   }
 
   for (int i = 0; i < st->client_count; i++) {
