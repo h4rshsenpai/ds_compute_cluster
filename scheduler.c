@@ -1,11 +1,16 @@
 #include "common.h"
 #include "messages.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 constexpr int DISCOVERY_PORT_DEFAULT = 9999;
+constexpr int MAX_CLIENTS = 64;
+constexpr int MAX_JOBS = 64;
 
 enum scheduler_algorithm { FIFO, PRIORITY };
 
@@ -19,6 +24,12 @@ struct sched_state {
   int discovery_socket;
   in_port_t port;
   int sched_socket;
+
+  int client_sockets[MAX_CLIENTS];
+  int client_count;
+  struct Job jobs[MAX_JOBS];
+  int job_count;
+  int next_job_id;
 };
 
 struct scheduler_args parse_cli(int argc, char **argv) {
@@ -95,6 +106,7 @@ void handle_discovery_messages(struct sched_state *st) {
   printf("address_len %d\n", address_len);
   if (message_len == -1) {
     perror(NULL);
+    free(buf);
     return;
   }
 
@@ -113,6 +125,7 @@ void handle_discovery_messages(struct sched_state *st) {
 
   sendto(st->discovery_socket, buf, 1024, 0, (struct sockaddr *)&addr,
          sizeof addr);
+  free(buf);
 }
 
 bool init_scheduler_socket(struct sched_state *st) {
@@ -141,6 +154,237 @@ bool init_scheduler_socket(struct sched_state *st) {
   return true;
 }
 
+/* ---------------- client messages ---------------- */
+
+static void handle_login_request(int client_socket, const struct Message *m) {
+  size_t off = 0;
+  char *username = get_str(m->data, &off);
+  free(username);
+
+  uint8_t response = 1;
+  send_message(client_socket, LOGIN_RESPONSE, &response, sizeof response);
+}
+
+static void handle_nodes_request(int client_socket) {
+  uint8_t response = 0;
+  send_message(client_socket, NODES_RESPONSE, &response, sizeof response);
+}
+
+static void handle_submit_job(struct sched_state *st, int client_socket,
+                              const struct Message *m) {
+  const uint8_t *data = m->data;
+  size_t off = 0;
+  char *file_path = get_str(data, &off);
+  int priority = get_u32(data, &off);
+  int cores = get_u32(data, &off);
+  int ram = get_u32(data, &off);
+  int max_time = get_u32(data, &off);
+  int gpu = get_u32(data, &off);
+  uint8_t argc = get_u8(data, &off);
+  for (int i = 0; i < argc; i++) {
+    char *arg = get_str(data, &off);
+    free(arg);
+  }
+
+  int job_id = 0;
+  if (st->job_count < MAX_JOBS) {
+    job_id = st->next_job_id++;
+    st->jobs[st->job_count++] = (struct Job){
+        .state = QUEUED,
+        .job_id = job_id,
+        .priority = priority,
+        .cores = cores,
+        .ram = ram,
+        .max_time = max_time,
+        .gpu = gpu,
+        .executable_path = file_path,
+    };
+  } else {
+    free(file_path);
+  }
+
+  uint8_t response[4];
+  off = 0;
+  put_u32(response, &off, job_id);
+  send_message(client_socket, SUBMIT_JOB_RESPONSE, response, off);
+}
+
+static struct Job *find_job(struct sched_state *st, int job_id) {
+  for (int i = 0; i < st->job_count; i++) {
+    if (st->jobs[i].job_id == job_id) {
+      return &st->jobs[i];
+    }
+  }
+  return NULL;
+}
+
+static void handle_status_request(struct sched_state *st, int client_socket,
+                                  const struct Message *m) {
+  size_t off = 0;
+  int job_id = get_u32(m->data, &off);
+  struct Job *job = find_job(st, job_id);
+  enum JobState state = job ? job->state : FAILED;
+  const char *failure_reason = job ? "" : "job not found";
+
+  uint8_t response[64];
+  off = 0;
+  put_u32(response, &off, state);
+  put_u32(response, &off, 0);
+  put_u32(response, &off, job_id);
+  put_u32(response, &off, state);
+  put_u32(response, &off, 0);
+  put_u32(response, &off, 0);
+  put_u32(response, &off, 0);
+  put_str(response, &off, failure_reason);
+  put_str(response, &off, "");
+  send_message(client_socket, STATUS_RESPONSE, response, off);
+}
+
+static void handle_logs_request(int client_socket, const struct Message *m) {
+  size_t off = 0;
+  (void)get_u32(m->data, &off);
+
+  uint8_t response[5];
+  off = 0;
+  put_u8(response, &off, 0);
+  put_str(response, &off, "");
+  send_message(client_socket, LOGS_RESPONSE, response, off);
+}
+
+static void handle_log_subscribe_request(int client_socket,
+                                         const struct Message *m) {
+  size_t off = 0;
+  (void)get_u32(m->data, &off);
+
+  uint8_t response = 0;
+  send_message(client_socket, LOG_SUBSCRIBE_RESPONSE, &response,
+               sizeof response);
+}
+
+static void handle_cancel_job(struct sched_state *st, int client_socket,
+                              const struct Message *m) {
+  size_t off = 0;
+  int job_id = get_u32(m->data, &off);
+  struct Job *job = find_job(st, job_id);
+  bool cancelled = job && job->state == QUEUED;
+  if (cancelled) {
+    job->state = CANCELLED;
+  }
+
+  uint8_t response = cancelled;
+  send_message(client_socket, CANCEL_JOB_RESPONSE, &response, sizeof response);
+}
+
+static void handle_client_message(struct sched_state *st, int client_socket,
+                                  struct Message *m) {
+  switch (m->type) {
+  case LOGIN_REQUEST:
+    handle_login_request(client_socket, m);
+    break;
+  case NODES_REQUEST:
+    handle_nodes_request(client_socket);
+    break;
+  case SUBMIT_JOB:
+    handle_submit_job(st, client_socket, m);
+    break;
+  case STATUS_REQUEST:
+    handle_status_request(st, client_socket, m);
+    break;
+  case LOGS_REQUEST:
+    handle_logs_request(client_socket, m);
+    break;
+  case LOG_SUBSCRIBE_REQUEST:
+    handle_log_subscribe_request(client_socket, m);
+    break;
+  case CANCEL_JOB:
+    handle_cancel_job(st, client_socket, m);
+    break;
+  case CLIENT_HEARTBEAT:
+    send_message(client_socket, CLIENT_HEARTBEAT, NULL, 0);
+    break;
+  default:
+    printf("unexpected message type %d from client\n", m->type);
+    break;
+  }
+  free_message(m);
+}
+
+/* ---------------- event loop ---------------- */
+
+static void accept_client(struct sched_state *st) {
+  int client_socket = accept(st->sched_socket, NULL, NULL);
+  if (client_socket == -1) {
+    perror("accept");
+    return;
+  }
+  st->client_sockets[st->client_count++] = client_socket;
+}
+
+static void run_event_loop(struct sched_state *st) {
+  while (true) {
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(st->discovery_socket, &fds);
+    int max_fd = st->discovery_socket;
+
+    if (st->client_count < MAX_CLIENTS) {
+      FD_SET(st->sched_socket, &fds);
+    }
+    if (st->sched_socket > max_fd) {
+      max_fd = st->sched_socket;
+    }
+
+    for (int i = 0; i < st->client_count; i++) {
+      int client_socket = st->client_sockets[i];
+      FD_SET(client_socket, &fds);
+      if (client_socket > max_fd) {
+        max_fd = client_socket;
+      }
+    }
+
+    if (select(max_fd + 1, &fds, NULL, NULL, NULL) == -1) {
+      if (errno == EINTR) {
+        continue;
+      }
+      perror("select");
+      break;
+    }
+
+    if (FD_ISSET(st->discovery_socket, &fds)) {
+      handle_discovery_messages(st);
+    }
+
+    if (st->client_count < MAX_CLIENTS &&
+        FD_ISSET(st->sched_socket, &fds)) {
+      accept_client(st);
+    }
+
+    for (int i = 0; i < st->client_count;) {
+      int client_socket = st->client_sockets[i];
+      if (!FD_ISSET(client_socket, &fds)) {
+        i++;
+        continue;
+      }
+
+      struct Message m;
+      if (!recv_message(client_socket, &m)) {
+        printf("client disconnected\n");
+        close(client_socket);
+        st->client_sockets[i] = st->client_sockets[--st->client_count];
+        continue;
+      }
+      handle_client_message(st, client_socket, &m);
+      i++;
+    }
+  }
+
+  for (int i = 0; i < st->client_count; i++) {
+    close(st->client_sockets[i]);
+  }
+  close(st->discovery_socket);
+  close(st->sched_socket);
+}
+
 int main(int argc, char **argv) {
   struct scheduler_args args = parse_cli(argc, argv);
 
@@ -148,10 +392,9 @@ int main(int argc, char **argv) {
 
   struct sched_state state = {};
   state.port = args.port;
+  state.next_job_id = 1;
   init_discovery_socket(&state);
   init_scheduler_socket(&state);
 
-  while (true) {
-    handle_discovery_messages(&state);
-  }
+  run_event_loop(&state);
 }
