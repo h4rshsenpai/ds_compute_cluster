@@ -34,6 +34,7 @@ struct sched_state {
   int sched_socket;
 
   int client_sockets[MAX_CLIENTS];
+  char *client_usernames[MAX_CLIENTS];
   int client_count;
   struct Job jobs[MAX_JOBS];
   int job_worker_ids[MAX_JOBS]; // worker each job ran on, 0 if never sent
@@ -169,12 +170,35 @@ bool init_scheduler_socket(struct sched_state *st) {
 
 /* ---------------- client messages ---------------- */
 
-static void handle_login_request(int client_socket, const struct Message *m) {
+static int find_client_index(struct sched_state *st, int client_socket) {
+  for (int i = 0; i < st->client_count; i++) {
+    if (st->client_sockets[i] == client_socket) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static char *copy_string(const char *value) {
+  size_t size = strlen(value) + 1;
+  char *copy = malloc(size);
+  memcpy(copy, value, size);
+  return copy;
+}
+
+static void handle_login_request(struct sched_state *st, int client_socket,
+                                 const struct Message *m) {
   size_t off = 0;
   char *username = get_str(m->data, &off);
-  free(username);
+  int client_index = find_client_index(st, client_socket);
+  uint8_t response = client_index != -1;
+  if (client_index != -1) {
+    free(st->client_usernames[client_index]);
+    st->client_usernames[client_index] = username;
+  } else {
+    free(username);
+  }
 
-  uint8_t response = 1;
   send_message(client_socket, LOGIN_RESPONSE, &response, sizeof response);
 }
 
@@ -275,6 +299,9 @@ static void handle_submit_job(struct sched_state *st, int client_socket,
     free(arg);
   }
 
+  int owner_index = find_client_index(st, client_socket);
+  const char *owner_username =
+      owner_index == -1 ? NULL : st->client_usernames[owner_index];
   int job_id = 0;
   uint8_t *executable_data = NULL;
   uint32_t executable_size = 0;
@@ -295,6 +322,8 @@ static void handle_submit_job(struct sched_state *st, int client_socket,
         .executable_path = file_path,
         .executable_size = executable_size,
         .executable_data = executable_data,
+        .owner_username =
+            owner_username ? copy_string(owner_username) : NULL,
     };
   } else {
     free(file_path);
@@ -428,6 +457,19 @@ static void handle_worker_register(struct sched_state *st, int sock,
   send_message(sock, WORKER_REGISTER_RESPONSE, response, off);
 }
 
+static void forward_job_event(struct sched_state *st, const struct Job *job,
+                              const struct Message *m) {
+  if (job->owner_username == NULL) {
+    return;
+  }
+  for (int i = 0; i < st->client_count; i++) {
+    const char *username = st->client_usernames[i];
+    if (username && strcmp(username, job->owner_username) == 0) {
+      send_message(st->client_sockets[i], JOB_EVENT, m->data, m->data_len);
+    }
+  }
+}
+
 // payload: job_id, state, ram, page_fault_count, cpu_time, failure_reason, logs
 static void handle_worker_job_event(struct sched_state *st,
                                     const struct Message *m) {
@@ -447,6 +489,7 @@ static void handle_worker_job_event(struct sched_state *st,
     if (state != RUNNING) {
       release_job(st, job);
     }
+    forward_job_event(st, job, m);
   }
   free(failure_reason);
   free(logs);
@@ -526,7 +569,7 @@ static void handle_client_message(struct sched_state *st, int client_socket,
                                   struct Message *m) {
   switch (m->type) {
   case LOGIN_REQUEST:
-    handle_login_request(client_socket, m);
+    handle_login_request(st, client_socket, m);
     break;
   case NODES_REQUEST:
     handle_nodes_request(st, client_socket);
@@ -572,7 +615,9 @@ static void accept_client(struct sched_state *st) {
     perror("accept");
     return;
   }
-  st->client_sockets[st->client_count++] = client_socket;
+  int client_index = st->client_count++;
+  st->client_sockets[client_index] = client_socket;
+  st->client_usernames[client_index] = NULL;
 }
 
 static void run_event_loop(struct sched_state *st) {
@@ -630,7 +675,11 @@ static void run_event_loop(struct sched_state *st) {
           printf("client disconnected\n");
         }
         close(client_socket);
-        st->client_sockets[i] = st->client_sockets[--st->client_count];
+        int last_client = --st->client_count;
+        free(st->client_usernames[i]);
+        st->client_sockets[i] = st->client_sockets[last_client];
+        st->client_usernames[i] = st->client_usernames[last_client];
+        st->client_usernames[last_client] = NULL;
         continue;
       }
       handle_client_message(st, client_socket, &m);
@@ -642,6 +691,7 @@ static void run_event_loop(struct sched_state *st) {
 
   for (int i = 0; i < st->client_count; i++) {
     close(st->client_sockets[i]);
+    free(st->client_usernames[i]);
   }
   close(st->discovery_socket);
   close(st->sched_socket);

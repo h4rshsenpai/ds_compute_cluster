@@ -30,6 +30,7 @@ struct Job {
   const char *executable_path;
   uint32_t executable_size;
   const uint8_t *executable_data;
+  const char *owner_username;
 };
 
 struct JobEvent {
