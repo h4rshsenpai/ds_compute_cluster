@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
@@ -66,11 +67,21 @@ static enum JobState to_job_state(job_state_t s) {
 /* ---------------- setup ---------------- */
 
 static void parse_cli_args(int argc, char **argv, struct WorkerState *w) {
-  // TODO
-  (void)argc;
-  (void)argv;
-  w->discovery_port = htons(9999);
+  if (argc != 1 && argc != 3) {
+    die("[WORKER] usage: ./worker [-gpu <count>]");
+  }
+  w->gpu = 0;
+  if (argc == 3) {
+    char *end;
+    long gpu = strtol(argv[2], &end, 10);
+    if (strcmp(argv[1], "-gpu") != 0 || argv[2][0] == '\0' || *end != '\0' ||
+        gpu < 0 || gpu > INT_MAX) {
+      die("[WORKER] usage: ./worker [-gpu <count>]");
+    }
+    w->gpu = (int)gpu;
+  }
 
+  w->discovery_port = htons(9999);
   w->cores = sysconf(_SC_NPROCESSORS_ONLN);
 #ifdef __APPLE__
   uint64_t total_ram = 0;
@@ -83,7 +94,6 @@ static void parse_cli_args(int argc, char **argv, struct WorkerState *w) {
   sysinfo(&si);
   w->ram = (uint64_t)si.totalram * si.mem_unit / (1024 * 1024);
 #endif
-  w->gpu = 0;
 }
 
 // broadcast a DiscoveryRequest and wait for the scheduler's DiscoveryResponse;
