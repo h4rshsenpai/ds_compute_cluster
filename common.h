@@ -38,6 +38,8 @@ struct JobEvent {
   const char *logs;
 };
 
+enum WorkerState { WORKER_ALIVE, WORKER_SUSPECTED, WORKER_DEAD, WORKER_DRAINING };
+
 struct WorkerInfo {
   int worker_id;
   enum WorkerState worker_state;

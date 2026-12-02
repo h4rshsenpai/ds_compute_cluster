@@ -48,8 +48,6 @@ struct LoginResponse {
   bool status;
 };
 
-enum WorkerState { WORKER_ALIVE, WORKER_SUSPECTED, WORKER_DEAD, WORKER_DRAINING };
-
 // client -> scheduler (no payload)
 struct NodesRequest {;
 };
@@ -122,5 +120,5 @@ struct CancelJobResponse {
 
 // client <-> scheduler (no payload)
 struct ClientHeartbeat {
-  uint8_t reserved;
+  
 };
