@@ -32,6 +32,7 @@ struct worker_slot {
 
 struct sched_state {
   int discovery_socket;
+  in_port_t discovery_port;
   in_port_t port;
   int sched_socket;
   enum scheduler_algorithm alg;
@@ -117,7 +118,7 @@ void init_discovery_socket(struct sched_state *st) {
   }
   struct sockaddr_in sa = {0};
   sa.sin_family = AF_INET;
-  sa.sin_port = htons(9999);
+  sa.sin_port = st->discovery_port;
   sa.sin_addr.s_addr = htonl(INADDR_ANY);
   if (bind(st->discovery_socket, (struct sockaddr *)&sa, sizeof sa) != 0) {
     die("[SCHEDULER] failed to bind discovery socket");
@@ -798,6 +799,7 @@ int main(int argc, char **argv) {
   print_startup_header(args);
 
   struct sched_state state = {};
+  state.discovery_port = args.discovery_port;
   state.port = args.port;
   state.alg = args.alg;
   state.last_priority_age_ms = monotonic_ms();
