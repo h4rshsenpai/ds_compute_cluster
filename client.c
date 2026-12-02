@@ -1,4 +1,4 @@
-#define _DEFAULT_SOURCE // getline, clock_gettime under -std=c23
+#define _DEFAULT_SOURCE // getline under -std=c23
 
 #include "common.h"
 #include "messages.h"
@@ -8,32 +8,19 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
-#include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 
-#define MSG_BUF_SIZE (128 * 1024)
-#define REPLY_TIMEOUT_MS 2000
-#define MAX_CLIENT_JOBS 256
+#define REPLY_TIMEOUT_SEC 2
 #define MSG_QUEUE_CAP 64
 #define MAX_TOKENS 64
+#define REQ_BUF_SIZE 4096
 
 struct ClientArgs {
   in_addr_t scheduler_ip;
   in_port_t scheduler_port;
   char *username;
   in_port_t discovery_port;
-};
-
-struct ClientJob {
-  int job_id;
-  enum JobState state;
-};
-
-// a scheduler message received while a handler was waiting for a different
-// reply; handled by the main loop after the handler returns
-struct QueuedMsg {
-  uint8_t *data;
-  size_t len;
 };
 
 struct ClientState {
@@ -44,219 +31,83 @@ struct ClientState {
   int scheduler_socket;
 
   bool running;
-  bool logged_in;
-  int subscribed_job_id; // -1 if none
-
-  struct ClientJob jobs[MAX_CLIENT_JOBS]; // jobs submitted this session
-  int n_jobs;
-
-  struct QueuedMsg msg_queue[MSG_QUEUE_CAP]; // ring buffer
-  size_t q_head;
-  size_t q_len;
+  // messages received by a handler while it waited for its own reply;
+  // processed by the main loop after the handler returns
+  struct Message queue[MSG_QUEUE_CAP];
+  int queue_len;
 };
 
-static const char *job_state_str(enum JobState s) {
-  switch (s) {
-  case QUEUED: return "QUEUED";
-  case RUNNING: return "RUNNING";
-  case COMPLETED: return "COMPLETED";
-  case FAILED: return "FAILED";
-  case CANCELLED: return "CANCELLED";
-  case WAITING: return "WAITING";
-  case LOST: return "LOST";
-  case FAILED_PERMANENT: return "FAILED_PERMANENT";
-  }
-  return "UNKNOWN";
+static const char *job_state_str(uint32_t s) {
+  static const char *names[] = {"QUEUED",    "RUNNING", "COMPLETED",
+                                "FAILED",    "CANCELLED", "WAITING",
+                                "LOST",      "FAILED_PERMANENT"};
+  return s < sizeof names / sizeof names[0] ? names[s] : "UNKNOWN";
 }
 
-static const char *worker_state_str(enum WorkerState s) {
-  switch (s) {
-  case WORKER_ALIVE: return "ALIVE";
-  case WORKER_SUSPECTED: return "SUSPECTED";
-  case WORKER_DEAD: return "DEAD";
-  case WORKER_DRAINING: return "DRAINING";
-  }
-  return "UNKNOWN";
+static const char *worker_state_str(uint32_t s) {
+  static const char *names[] = {"ALIVE", "SUSPECTED", "DEAD", "DRAINING"};
+  return s < sizeof names / sizeof names[0] ? names[s] : "UNKNOWN";
 }
 
-static bool is_terminal(enum JobState s) {
-  return s == COMPLETED || s == FAILED || s == CANCELLED ||
-         s == FAILED_PERMANENT;
-}
+/* ---------------- talking to the scheduler ---------------- */
 
-/* ---------------- client state helpers ---------------- */
-
-static struct ClientJob *find_job(struct ClientState *st, int job_id) {
-  for (int i = 0; i < st->n_jobs; i++) {
-    if (st->jobs[i].job_id == job_id) {
-      return &st->jobs[i];
-    }
-  }
-  return NULL;
-}
-
-static void set_job_state(struct ClientState *st, int job_id,
-                          enum JobState state) {
-  struct ClientJob *job = find_job(st, job_id);
-  if (job) {
-    job->state = state;
-  }
-  if (is_terminal(state) && st->subscribed_job_id == job_id) {
-    st->subscribed_job_id = -1;
-  }
-}
-
-static void queue_push(struct ClientState *st, const uint8_t *buf,
-                       size_t len) {
-  if (st->q_len == MSG_QUEUE_CAP) {
-    printf("warning: message queue full, dropping message type %d\n", buf[0]);
+static void queue_push(struct ClientState *st, struct Message m) {
+  if (st->queue_len == MSG_QUEUE_CAP) {
+    printf("warning: message queue full, dropping message type %d\n", m.type);
+    free_message(&m);
     return;
   }
-  struct QueuedMsg *m = &st->msg_queue[(st->q_head + st->q_len) % MSG_QUEUE_CAP];
-  m->data = malloc(len);
-  memcpy(m->data, buf, len);
-  m->len = len;
-  st->q_len++;
+  st->queue[st->queue_len++] = m;
 }
 
-static bool queue_pop(struct ClientState *st, struct QueuedMsg *out) {
-  if (st->q_len == 0) {
-    return false;
-  }
-  *out = st->msg_queue[st->q_head];
-  st->q_head = (st->q_head + 1) % MSG_QUEUE_CAP;
-  st->q_len--;
-  return true;
-}
-
-/* ---------------- socket I/O ---------------- */
-
-static bool send_msg(struct ClientState *st, const uint8_t *buf, size_t len) {
-  ssize_t n = send(st->scheduler_socket, buf, len, 0);
-  if (n != (ssize_t)len) {
-    perror("send");
-    printf("failed to send message to scheduler\n");
-    st->running = false;
-    return false;
-  }
-  return true;
-}
-
-// one recv == one message (buffer is large enough for any message)
-static bool recv_msg(struct ClientState *st, uint8_t *buf, size_t *len) {
-  ssize_t n = recv(st->scheduler_socket, buf, MSG_BUF_SIZE, 0);
-  if (n <= 0) {
-    if (n < 0) {
-      perror("recv");
-    }
-    printf("scheduler disconnected\n");
-    st->running = false;
-    return false;
-  }
-  *len = (size_t)n;
-  return true;
-}
-
-static long now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
-}
-
-// Wait up to REPLY_TIMEOUT_MS for a message of type `expected`. Messages of
-// other types are queued for the main loop. Returns false on timeout or
-// disconnect.
-static bool recv_reply(struct ClientState *st, enum MessageType expected,
-                       uint8_t *buf, size_t *len) {
-  long deadline = now_ms() + REPLY_TIMEOUT_MS;
-  while (st->running) {
-    long remaining = deadline - now_ms();
-    if (remaining <= 0) {
-      return false;
-    }
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(st->scheduler_socket, &rfds);
-    struct timeval tv = {.tv_sec = remaining / 1000,
-                         .tv_usec = (remaining % 1000) * 1000};
-    int ret = select(st->scheduler_socket + 1, &rfds, NULL, NULL, &tv);
-    if (ret == -1) {
-      if (errno == EINTR) {
-        continue;
-      }
-      perror("select");
-      return false;
-    }
-    if (ret == 0) {
-      return false;
-    }
-    if (!recv_msg(st, buf, len)) {
-      return false;
-    }
-    if (buf[0] == expected) {
+// poll recv_message until a message of `type` arrives; queue everything else
+static bool wait_for(struct ClientState *st, enum MessageType type,
+                     struct Message *out) {
+  struct Message m;
+  while (recv_message(st->scheduler_socket, &m)) {
+    if (m.type == type) {
+      *out = m;
       return true;
     }
-    queue_push(st, buf, *len);
+    queue_push(st, m);
   }
-  return false;
+  return false; // timeout or disconnect
 }
 
-// send a request and wait for its reply; `reply`/`reply_len` receive the reply
-static bool request(struct ClientState *st, const uint8_t *req, size_t req_len,
-                    enum MessageType expected, uint8_t *reply,
-                    size_t *reply_len) {
-  if (!send_msg(st, req, req_len)) {
+// send a request and wait for its reply
+static bool request(struct ClientState *st, enum MessageType type,
+                    const uint8_t *payload, size_t len,
+                    enum MessageType reply_type, struct Message *reply) {
+  if (!send_message(st->scheduler_socket, type, payload, len) ||
+      !wait_for(st, reply_type, reply)) {
+    printf("no response from scheduler\n");
     return false;
   }
-  return recv_reply(st, expected, reply, reply_len);
-}
-
-// helper for the many requests whose payload is a single job id
-static bool job_id_request(struct ClientState *st, enum MessageType type,
-                           int job_id, enum MessageType expected,
-                           uint8_t *reply, size_t *reply_len) {
-  uint8_t req[16];
-  size_t off = 0;
-  put_u8(req, &off, type);
-  put_u32(req, &off, (uint32_t)job_id);
-  return request(st, req, off, expected, reply, reply_len);
+  return true;
 }
 
 /* ---------------- commands ---------------- */
 
-static bool cmd_login(struct ClientState *st) {
-  static uint8_t req[MSG_BUF_SIZE], reply[MSG_BUF_SIZE];
-  size_t off = 0, len = 0;
-  put_u8(req, &off, LOGIN_REQUEST);
-  put_str(req, &off, st->username);
-  if (!request(st, req, off, LOGIN_RESPONSE, reply, &len)) {
-    return false;
+static void cmd_login(struct ClientState *st) {
+  uint8_t buf[REQ_BUF_SIZE];
+  size_t off = 0;
+  put_str(buf, &off, st->username);
+
+  struct Message reply;
+  if (!request(st, LOGIN_REQUEST, buf, off, LOGIN_RESPONSE, &reply)) {
+    return;
   }
-  struct Reader r = {reply, len, 1, true};
-  bool ok = get_u8(&r);
-  if (!r.ok) {
-    printf("malformed login response\n");
-    return false;
-  }
-  st->logged_in = ok;
-  if (ok) {
+  off = 0;
+  if (get_u8(reply.data, &off)) {
     printf("logged in as %s\n", st->username);
   } else {
     printf("login failed\n");
     st->running = false;
   }
-  return true;
-}
-
-static void print_submit_usage(void) {
-  printf("usage: submit <file> [-p prio] [-c cores] [-m ram] [-t time] "
-         "[-g gpu] [-- args...]\n");
+  free_message(&reply);
 }
 
 static bool parse_int(const char *s, int *out) {
-  if (!s) {
-    return false;
-  }
   char *end;
   long v = strtol(s, &end, 10);
   if (*s == '\0' || *end != '\0') {
@@ -266,200 +117,157 @@ static bool parse_int(const char *s, int *out) {
   return true;
 }
 
-// returns false only if the scheduler did not respond
-static bool cmd_submit(struct ClientState *st, int ntok, char **tok) {
+static void cmd_submit(struct ClientState *st, int ntok, char **tok) {
+  const char *usage = "usage: submit <file> [-p prio] [-c cores] [-m ram] "
+                      "[-t time] [-g gpu] [-- args...]\n";
   if (ntok < 2) {
-    print_submit_usage();
-    return true;
+    printf("%s", usage);
+    return;
   }
-  const char *file = tok[1];
   int priority = 0, cores = 1, ram = 0, max_time = 0, gpu = 0;
   int i = 2;
+  for (; i < ntok && strcmp(tok[i], "--") != 0; i += 2) {
+    int *field = NULL;
+    if (strcmp(tok[i], "-p") == 0) field = &priority;
+    else if (strcmp(tok[i], "-c") == 0) field = &cores;
+    else if (strcmp(tok[i], "-m") == 0) field = &ram;
+    else if (strcmp(tok[i], "-t") == 0) field = &max_time;
+    else if (strcmp(tok[i], "-g") == 0) field = &gpu;
+    if (!field || i + 1 >= ntok || !parse_int(tok[i + 1], field)) {
+      printf("%s", usage);
+      return;
+    }
+  }
+  if (i < ntok) {
+    i++; // skip "--"
+  }
+
+  uint8_t buf[REQ_BUF_SIZE];
+  size_t off = 0;
+  put_str(buf, &off, tok[1]);
+  put_u32(buf, &off, priority);
+  put_u32(buf, &off, cores);
+  put_u32(buf, &off, ram);
+  put_u32(buf, &off, max_time);
+  put_u32(buf, &off, gpu);
+  put_u8(buf, &off, ntok - i); // argc
   for (; i < ntok; i++) {
-    if (strcmp(tok[i], "--") == 0) {
-      i++;
-      break;
-    }
-    int *target = NULL;
-    if (strcmp(tok[i], "-p") == 0) target = &priority;
-    else if (strcmp(tok[i], "-c") == 0) target = &cores;
-    else if (strcmp(tok[i], "-m") == 0) target = &ram;
-    else if (strcmp(tok[i], "-t") == 0) target = &max_time;
-    else if (strcmp(tok[i], "-g") == 0) target = &gpu;
-    if (!target || i + 1 >= ntok || !parse_int(tok[i + 1], target)) {
-      print_submit_usage();
-      return true;
-    }
-    i++;
-  }
-  int argc = ntok - i;
-  if (argc > 255) {
-    printf("too many job arguments (max 255)\n");
-    return true;
-  }
-  if (st->n_jobs == MAX_CLIENT_JOBS) {
-    printf("job limit for this session reached\n");
-    return true;
+    put_str(buf, &off, tok[i]);
   }
 
-  static uint8_t req[MSG_BUF_SIZE], reply[MSG_BUF_SIZE];
-  size_t off = 0, len = 0;
-  put_u8(req, &off, SUBMIT_JOB);
-  put_str(req, &off, file);
-  put_u32(req, &off, (uint32_t)priority);
-  put_u32(req, &off, (uint32_t)cores);
-  put_u32(req, &off, (uint32_t)ram);
-  put_u32(req, &off, (uint32_t)max_time);
-  put_u32(req, &off, (uint32_t)gpu);
-  put_u8(req, &off, (uint8_t)argc);
-  for (int a = i; a < ntok; a++) {
-    put_str(req, &off, tok[a]);
+  struct Message reply;
+  if (!request(st, SUBMIT_JOB, buf, off, SUBMIT_JOB_RESPONSE, &reply)) {
+    return;
   }
-
-  if (!request(st, req, off, SUBMIT_JOB_RESPONSE, reply, &len)) {
-    return false;
-  }
-  struct Reader r = {reply, len, 1, true};
-  int job_id = (int)get_u32(&r);
-  if (!r.ok) {
-    printf("malformed submit response\n");
-    return true;
-  }
-  st->jobs[st->n_jobs++] = (struct ClientJob){job_id, QUEUED};
-  printf("submitted job %d\n", job_id);
-  return true;
+  off = 0;
+  printf("submitted job %u\n", get_u32(reply.data, &off));
+  free_message(&reply);
 }
 
-static bool cmd_status(struct ClientState *st, int job_id) {
-  static uint8_t reply[MSG_BUF_SIZE];
-  size_t len = 0;
-  if (!job_id_request(st, STATUS_REQUEST, job_id, STATUS_RESPONSE, reply,
-                      &len)) {
-    return false;
+// payload: job_id, state, ram, page_fault_count, cpu_time, failure_reason, logs
+static void print_job_event(const uint8_t *buf, size_t *off) {
+  uint32_t job_id = get_u32(buf, off);
+  uint32_t state = get_u32(buf, off);
+  uint32_t ram = get_u32(buf, off);
+  uint32_t page_faults = get_u32(buf, off);
+  uint32_t cpu_time = get_u32(buf, off);
+  char *failure = get_str(buf, off);
+  char *logs = get_str(buf, off);
+
+  printf("[job %u] %s | ram %u | page faults %u | cpu time %u\n", job_id,
+         job_state_str(state), ram, page_faults, cpu_time);
+  if (failure[0]) {
+    printf("  failure: %s\n", failure);
   }
-  struct Reader r = {reply, len, 1, true};
-  enum JobState state = (enum JobState)get_u32(&r);
-  int worker_id = (int)get_u32(&r);
-  struct JobEvent ev = get_job_event(&r);
-  if (r.ok) {
-    set_job_state(st, job_id, state);
-    printf("job %d: %s on worker %d | ram %d | page faults %d | cpu time %d\n",
-           job_id, job_state_str(state), worker_id, ev.ram,
-           ev.page_fault_count, ev.cpu_time);
-    if (ev.failure_reason[0] != '\0') {
-      printf("  failure: %s\n", ev.failure_reason);
-    }
+  if (logs[0]) {
+    printf("%s\n", logs);
+  }
+  free(failure);
+  free(logs);
+}
+
+static void cmd_status(struct ClientState *st, int job_id) {
+  uint8_t buf[4];
+  size_t off = 0;
+  put_u32(buf, &off, job_id);
+
+  struct Message reply;
+  if (!request(st, STATUS_REQUEST, buf, off, STATUS_RESPONSE, &reply)) {
+    return;
+  }
+  off = 0;
+  uint32_t state = get_u32(reply.data, &off);
+  uint32_t worker_id = get_u32(reply.data, &off);
+  printf("job %d: %s on worker %u\n", job_id, job_state_str(state), worker_id);
+  print_job_event(reply.data, &off);
+  free_message(&reply);
+}
+
+static void cmd_logs(struct ClientState *st, int job_id) {
+  uint8_t buf[4];
+  size_t off = 0;
+  put_u32(buf, &off, job_id);
+
+  struct Message reply;
+  if (!request(st, LOGS_REQUEST, buf, off, LOGS_RESPONSE, &reply)) {
+    return;
+  }
+  off = 0;
+  bool ok = get_u8(reply.data, &off);
+  char *logs = get_str(reply.data, &off);
+  if (ok) {
+    printf("%s\n", logs);
   } else {
-    printf("malformed status response\n");
-  }
-  free_job_event(&ev);
-  return true;
-}
-
-static bool cmd_logs(struct ClientState *st, int job_id) {
-  static uint8_t reply[MSG_BUF_SIZE];
-  size_t len = 0;
-  if (!job_id_request(st, LOGS_REQUEST, job_id, LOGS_RESPONSE, reply, &len)) {
-    return false;
-  }
-  struct Reader r = {reply, len, 1, true};
-  bool ok = get_u8(&r);
-  char *logs = get_str(&r);
-  if (!r.ok) {
-    printf("malformed logs response\n");
-  } else if (!ok) {
     printf("no logs for job %d\n", job_id);
-  } else {
-    printf("---- logs for job %d ----\n%s", job_id, logs);
-    if (logs[0] != '\0' && logs[strlen(logs) - 1] != '\n') {
-      printf("\n");
-    }
-    printf("---- end logs ----\n");
   }
   free(logs);
-  return true;
+  free_message(&reply);
 }
 
-static bool cmd_follow(struct ClientState *st, int job_id) {
-  static uint8_t reply[MSG_BUF_SIZE];
-  size_t len = 0;
-  if (!job_id_request(st, LOG_SUBSCRIBE_REQUEST, job_id,
-                      LOG_SUBSCRIBE_RESPONSE, reply, &len)) {
-    return false;
+// for requests whose payload is a job id and reply is a single status byte
+static void job_status_cmd(struct ClientState *st, enum MessageType type,
+                           enum MessageType reply_type, int job_id,
+                           const char *ok_msg, const char *fail_msg) {
+  uint8_t buf[4];
+  size_t off = 0;
+  put_u32(buf, &off, job_id);
+
+  struct Message reply;
+  if (!request(st, type, buf, off, reply_type, &reply)) {
+    return;
   }
-  struct Reader r = {reply, len, 1, true};
-  bool ok = get_u8(&r);
-  if (r.ok && ok) {
-    st->subscribed_job_id = job_id;
-    printf("following logs for job %d\n", job_id);
-  } else {
-    printf("could not follow job %d\n", job_id);
-  }
-  return true;
+  off = 0;
+  printf("%s job %d\n", get_u8(reply.data, &off) ? ok_msg : fail_msg, job_id);
+  free_message(&reply);
 }
 
-static bool cmd_cancel(struct ClientState *st, int job_id) {
-  static uint8_t reply[MSG_BUF_SIZE];
-  size_t len = 0;
-  if (!job_id_request(st, CANCEL_JOB, job_id, CANCEL_JOB_RESPONSE, reply,
-                      &len)) {
-    return false;
+static void cmd_nodes(struct ClientState *st) {
+  struct Message reply;
+  if (!request(st, NODES_REQUEST, NULL, 0, NODES_RESPONSE, &reply)) {
+    return;
   }
-  struct Reader r = {reply, len, 1, true};
-  bool ok = get_u8(&r);
-  if (r.ok && ok) {
-    set_job_state(st, job_id, CANCELLED);
-    printf("cancelled job %d\n", job_id);
-  } else {
-    printf("could not cancel job %d\n", job_id);
-  }
-  return true;
-}
-
-static bool cmd_nodes(struct ClientState *st) {
-  static uint8_t reply[MSG_BUF_SIZE];
-  uint8_t req[1];
-  size_t off = 0, len = 0;
-  put_u8(req, &off, NODES_REQUEST);
-  if (!request(st, req, off, NODES_RESPONSE, reply, &len)) {
-    return false;
-  }
-  struct Reader r = {reply, len, 1, true};
-  uint8_t n_workers = get_u8(&r);
+  size_t off = 0;
+  const uint8_t *d = reply.data;
+  uint8_t n_workers = get_u8(d, &off);
   printf("%d worker(s)\n", n_workers);
-  for (int w = 0; w < n_workers && r.ok; w++) {
-    int id = (int)get_u32(&r);
-    enum WorkerState ws = (enum WorkerState)get_u32(&r);
-    int free_cores = (int)get_u32(&r);
-    int total_cores = (int)get_u32(&r);
-    int free_ram = (int)get_u32(&r);
-    int total_ram = (int)get_u32(&r);
-    int free_gpu = (int)get_u32(&r);
-    uint8_t n_running = get_u8(&r);
-    printf("  worker %d [%s] cores %d/%d ram %d/%d gpu %d jobs:", id,
-           worker_state_str(ws), free_cores, total_cores, free_ram, total_ram,
-           free_gpu);
-    for (int j = 0; j < n_running && r.ok; j++) {
-      printf(" %d", (int)get_u32(&r));
+  for (int w = 0; w < n_workers; w++) {
+    uint32_t id = get_u32(d, &off);
+    uint32_t state = get_u32(d, &off);
+    uint32_t free_cores = get_u32(d, &off);
+    uint32_t total_cores = get_u32(d, &off);
+    uint32_t free_ram = get_u32(d, &off);
+    uint32_t total_ram = get_u32(d, &off);
+    uint32_t free_gpu = get_u32(d, &off);
+    uint8_t n_jobs = get_u8(d, &off);
+    printf("  worker %u [%s] cores %u/%u ram %u/%u gpu %u jobs:", id,
+           worker_state_str(state), free_cores, total_cores, free_ram,
+           total_ram, free_gpu);
+    for (int j = 0; j < n_jobs; j++) {
+      printf(" %u", get_u32(d, &off));
     }
     printf("\n");
   }
-  if (!r.ok) {
-    printf("malformed nodes response\n");
-  }
-  return true;
-}
-
-static void cmd_jobs(struct ClientState *st) {
-  if (st->n_jobs == 0) {
-    printf("no jobs submitted this session\n");
-    return;
-  }
-  for (int i = 0; i < st->n_jobs; i++) {
-    printf("  job %d: %s%s\n", st->jobs[i].job_id,
-           job_state_str(st->jobs[i].state),
-           st->jobs[i].job_id == st->subscribed_job_id ? " (following)" : "");
-  }
+  free_message(&reply);
 }
 
 static void print_help(void) {
@@ -468,19 +276,18 @@ static void print_help(void) {
          "[-- args...]\n"
          "  status <job_id>\n"
          "  logs <job_id>\n"
-         "  follow <job_id>     stream logs of a running job\n"
+         "  follow <job_id>\n"
          "  cancel <job_id>\n"
-         "  nodes               list workers\n"
-         "  jobs                list jobs submitted this session\n"
+         "  nodes\n"
          "  help\n"
          "  quit\n");
 }
 
-static void handle_stdin_line(struct ClientState *st, char *line) {
+static void handle_command(struct ClientState *st, char *line) {
   char *tok[MAX_TOKENS];
   int ntok = 0;
-  for (char *t = strtok(line, " \t\r\n"); t && ntok < MAX_TOKENS;
-       t = strtok(NULL, " \t\r\n")) {
+  for (char *t = strtok(line, " \t\n"); t && ntok < MAX_TOKENS;
+       t = strtok(NULL, " \t\n")) {
     tok[ntok++] = t;
   }
   if (ntok == 0) {
@@ -488,93 +295,63 @@ static void handle_stdin_line(struct ClientState *st, char *line) {
   }
   const char *cmd = tok[0];
 
-  bool responded = true;
   if (strcmp(cmd, "submit") == 0) {
-    responded = cmd_submit(st, ntok, tok);
-  } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "logs") == 0 ||
-             strcmp(cmd, "follow") == 0 || strcmp(cmd, "cancel") == 0) {
-    int job_id;
-    if (ntok != 2 || !parse_int(tok[1], &job_id)) {
-      printf("usage: %s <job_id>\n", cmd);
-      return;
-    }
-    if (strcmp(cmd, "status") == 0) responded = cmd_status(st, job_id);
-    else if (strcmp(cmd, "logs") == 0) responded = cmd_logs(st, job_id);
-    else if (strcmp(cmd, "follow") == 0) responded = cmd_follow(st, job_id);
-    else responded = cmd_cancel(st, job_id);
-  } else if (strcmp(cmd, "nodes") == 0) {
-    responded = cmd_nodes(st);
-  } else if (strcmp(cmd, "jobs") == 0) {
-    cmd_jobs(st);
-  } else if (strcmp(cmd, "help") == 0) {
-    print_help();
-  } else if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "exit") == 0) {
-    st->running = false;
-  } else {
-    printf("unknown command '%s' (try 'help')\n", cmd);
-  }
-
-  if (!responded && st->running) {
-    printf("scheduler did not respond to '%s'\n", cmd);
-  }
-}
-
-/* ---------------- unsolicited scheduler messages ---------------- */
-
-static void handle_job_event(struct ClientState *st, struct Reader *r) {
-  struct JobEvent ev = get_job_event(r);
-  if (!r->ok) {
-    printf("malformed job event\n");
-    free_job_event(&ev);
+    cmd_submit(st, ntok, tok);
     return;
   }
-  printf("[job %d] %s", ev.job_id, job_state_str(ev.state));
-  if (ev.failure_reason[0] != '\0') {
-    printf(" (%s)", ev.failure_reason);
+  if (strcmp(cmd, "nodes") == 0) {
+    cmd_nodes(st);
+    return;
   }
-  printf("\n");
-  if (ev.logs[0] != '\0') {
-    printf("%s", ev.logs);
-    if (ev.logs[strlen(ev.logs) - 1] != '\n') {
-      printf("\n");
-    }
+  if (strcmp(cmd, "help") == 0) {
+    print_help();
+    return;
   }
-  set_job_state(st, ev.job_id, ev.state);
-  free_job_event(&ev);
+  if (strcmp(cmd, "quit") == 0) {
+    st->running = false;
+    return;
+  }
+
+  bool takes_id = strcmp(cmd, "status") == 0 || strcmp(cmd, "logs") == 0 ||
+                  strcmp(cmd, "follow") == 0 || strcmp(cmd, "cancel") == 0;
+  if (!takes_id) {
+    printf("unknown command '%s' (try 'help')\n", cmd);
+    return;
+  }
+  int job_id;
+  if (ntok != 2 || !parse_int(tok[1], &job_id)) {
+    printf("usage: %s <job_id>\n", cmd);
+    return;
+  }
+  if (strcmp(cmd, "status") == 0) {
+    cmd_status(st, job_id);
+  } else if (strcmp(cmd, "logs") == 0) {
+    cmd_logs(st, job_id);
+  } else if (strcmp(cmd, "follow") == 0) {
+    job_status_cmd(st, LOG_SUBSCRIBE_REQUEST, LOG_SUBSCRIBE_RESPONSE, job_id,
+                   "following", "could not follow");
+  } else {
+    job_status_cmd(st, CANCEL_JOB, CANCEL_JOB_RESPONSE, job_id, "cancelled",
+                   "could not cancel");
+  }
 }
 
-static void dispatch_message(struct ClientState *st, const uint8_t *buf,
-                             size_t len) {
-  struct Reader r = {buf, len, 1, true};
-  switch (buf[0]) {
+/* ---------------- messages not tied to a command ---------------- */
+
+static void handle_message(struct ClientState *st, struct Message *m) {
+  size_t off = 0;
+  switch (m->type) {
   case JOB_EVENT:
-    handle_job_event(st, &r);
+    print_job_event(m->data, &off);
     break;
-  case CLIENT_HEARTBEAT: {
-    uint8_t hb = CLIENT_HEARTBEAT;
-    send_msg(st, &hb, 1);
+  case CLIENT_HEARTBEAT:
+    send_message(st->scheduler_socket, CLIENT_HEARTBEAT, NULL, 0);
     break;
-  }
   default:
-    printf("unexpected message type %d from scheduler\n", buf[0]);
+    printf("unexpected message type %d from scheduler\n", m->type);
     break;
   }
-}
-
-static void handle_scheduler_message(struct ClientState *st) {
-  static uint8_t buf[MSG_BUF_SIZE];
-  size_t len = 0;
-  if (recv_msg(st, buf, &len)) {
-    dispatch_message(st, buf, len);
-  }
-}
-
-static void drain_queue(struct ClientState *st) {
-  struct QueuedMsg m;
-  while (queue_pop(st, &m)) {
-    dispatch_message(st, m.data, m.len);
-    free(m.data);
-  }
+  free_message(m);
 }
 
 /* ---------------- setup ---------------- */
@@ -655,6 +432,11 @@ bool init_sched_sock(struct ClientState *st) {
     perror(NULL);
     return false;
   }
+
+  // the scheduler should reply almost instantly; if it doesn't, recv fails
+  struct timeval timeout = {.tv_sec = REPLY_TIMEOUT_SEC};
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+
   st->scheduler_socket = sock;
   return true;
 }
@@ -663,28 +445,25 @@ bool init_sched_sock(struct ClientState *st) {
 
 static void run_event_loop(struct ClientState *st) {
   st->running = true;
-  st->subscribed_job_id = -1;
-
-  if (!cmd_login(st) && st->running) {
-    printf("warning: scheduler did not respond to login\n");
-  }
-  drain_queue(st);
+  cmd_login(st);
 
   char *line = NULL;
-  size_t line_cap = 0;
-
+  size_t cap = 0;
   while (st->running) {
+    // messages that arrived while a command was waiting for its reply
+    for (int i = 0; i < st->queue_len; i++) {
+      handle_message(st, &st->queue[i]);
+    }
+    st->queue_len = 0;
+
     printf("> ");
     fflush(stdout);
 
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(STDIN_FILENO, &rfds);
-    FD_SET(st->scheduler_socket, &rfds);
-    int maxfd = st->scheduler_socket > STDIN_FILENO ? st->scheduler_socket
-                                                    : STDIN_FILENO;
-    int ret = select(maxfd + 1, &rfds, NULL, NULL, NULL);
-    if (ret == -1) {
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(STDIN_FILENO, &fds);
+    FD_SET(st->scheduler_socket, &fds);
+    if (select(st->scheduler_socket + 1, &fds, NULL, NULL, NULL) == -1) {
       if (errno == EINTR) {
         continue;
       }
@@ -692,27 +471,23 @@ static void run_event_loop(struct ClientState *st) {
       break;
     }
 
-    if (FD_ISSET(STDIN_FILENO, &rfds)) {
-      if (getline(&line, &line_cap, stdin) == -1) {
-        printf("\n");
-        st->running = false;
+    if (FD_ISSET(STDIN_FILENO, &fds)) {
+      if (getline(&line, &cap, stdin) == -1) {
+        break; // EOF
+      }
+      handle_command(st, line);
+    } else if (FD_ISSET(st->scheduler_socket, &fds)) {
+      struct Message m;
+      if (!recv_message(st->scheduler_socket, &m)) {
+        printf("\nscheduler disconnected\n");
         break;
       }
-      handle_stdin_line(st, line);
-      drain_queue(st);
-      // the handler may have consumed the socket's pending data; let the
-      // next select() re-check it
-      continue;
-    }
-
-    if (FD_ISSET(st->scheduler_socket, &rfds)) {
       printf("\n");
-      handle_scheduler_message(st);
+      handle_message(st, &m);
     }
   }
 
   free(line);
-  drain_queue(st); // free anything left
   close(st->scheduler_socket);
 }
 
@@ -721,8 +496,7 @@ int main(int argc, char **argv) {
 
   parse_cli_args(argc, argv, &state);
 
-  auto ret = attempt_discovery(&state);
-  if (!ret) {
+  if (!attempt_discovery(&state)) {
     die("discovery failed");
   }
 

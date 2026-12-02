@@ -54,36 +54,30 @@ struct WorkerInfo {
   int *running_job_ids;
 };
 
-/* ---------------- wire encoding ----------------
- * Byte 0 of every message is the MessageType. Fields follow in a fixed order:
+/* ---------------- wire format ----------------
+ * Every message on the socket is:
+ *   u32 len | u8 type | payload          (len = 1 + payload size)
+ * Payload fields, in a fixed order per message type:
  *   u8   1 byte (bools, array counts)
- *   u32  4 bytes, network byte order (ints, enums, ids)
+ *   u32  4 bytes (ints, enums, ids)
  *   str  u32 length + bytes, no NUL
- * Encoders write at buf + *off and advance *off; no bounds checking, the
- * caller provides a buffer big enough for the message.
+ * All multi-byte values are in network byte order.
  */
+struct Message; // messages.h
+
+// send one message: len | type | payload
+bool send_message(int sock, uint8_t type, const uint8_t *payload, uint32_t len);
+// receive exactly one message; msg->data is a malloc'd copy of the payload.
+// false on disconnect, error or timeout (SO_RCVTIMEO)
+bool recv_message(int sock, struct Message *msg);
+void free_message(struct Message *msg);
+
+// encoders/decoders: read or write at buf + *off and advance *off
 void put_u8(uint8_t *buf, size_t *off, uint8_t v);
 void put_u32(uint8_t *buf, size_t *off, uint32_t v);
 void put_str(uint8_t *buf, size_t *off, const char *s);
-
-/* ---------------- wire decoding ----------------
- * Cursor over a received message. Any out-of-bounds read sets ok = false and
- * every later read returns 0 / "", so callers can read all fields and check
- * ok once at the end. Start with off = 1 to skip the type byte.
- */
-struct Reader {
-  const uint8_t *buf;
-  size_t len;
-  size_t off;
-  bool ok;
-};
-
-uint8_t get_u8(struct Reader *r);
-uint32_t get_u32(struct Reader *r);
-// malloc'd NUL-terminated copy (empty string on error); caller frees
-char *get_str(struct Reader *r);
-// job_id, state, ram, page_fault_count, cpu_time, failure_reason, logs
-struct JobEvent get_job_event(struct Reader *r);
-void free_job_event(struct JobEvent *ev);
+uint8_t get_u8(const uint8_t *buf, size_t *off);
+uint32_t get_u32(const uint8_t *buf, size_t *off);
+char *get_str(const uint8_t *buf, size_t *off); // malloc'd, NUL-terminated
 
 #endif

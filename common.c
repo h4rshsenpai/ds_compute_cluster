@@ -1,10 +1,56 @@
 #include "common.h"
+#include "messages.h"
 #include <arpa/inet.h>
 #include <string.h>
+#include <sys/socket.h>
 
 [[noreturn]] void die(char *msg) {
   printf("%s\n", msg);
   exit(1);
+}
+
+/* ---------------- send / receive ---------------- */
+
+bool send_message(int sock, uint8_t type, const uint8_t *payload,
+                  uint32_t len) {
+  size_t total = 5 + len;
+  uint8_t *buf = malloc(total);
+  size_t off = 0;
+  put_u32(buf, &off, 1 + len);
+  put_u8(buf, &off, type);
+  if (len > 0) {
+    memcpy(buf + off, payload, len);
+  }
+  ssize_t n = send(sock, buf, total, 0);
+  free(buf);
+  return n == (ssize_t)total;
+}
+
+bool recv_message(int sock, struct Message *msg) {
+  uint8_t hdr[5];
+  if (recv(sock, hdr, sizeof hdr, MSG_WAITALL) != sizeof hdr) {
+    return false;
+  }
+  size_t off = 0;
+  uint32_t len = get_u32(hdr, &off);
+  if (len == 0) {
+    return false;
+  }
+  msg->type = (enum MessageType)get_u8(hdr, &off);
+  msg->data_len = len - 1;
+  msg->data = malloc(msg->data_len + 1);
+  if (msg->data_len > 0 &&
+      recv(sock, msg->data, msg->data_len, MSG_WAITALL) !=
+          (ssize_t)msg->data_len) {
+    free(msg->data);
+    return false;
+  }
+  return true;
+}
+
+void free_message(struct Message *msg) {
+  free(msg->data);
+  msg->data = NULL;
 }
 
 /* ---------------- encoding ---------------- */
@@ -29,53 +75,24 @@ void put_str(uint8_t *buf, size_t *off, const char *s) {
 
 /* ---------------- decoding ---------------- */
 
-uint8_t get_u8(struct Reader *r) {
-  if (!r->ok || r->off + 1 > r->len) {
-    r->ok = false;
-    return 0;
-  }
-  return r->buf[r->off++];
+uint8_t get_u8(const uint8_t *buf, size_t *off) {
+  uint8_t v = buf[*off];
+  *off += 1;
+  return v;
 }
 
-uint32_t get_u32(struct Reader *r) {
-  uint32_t n = 0;
-  if (!r->ok || r->off + sizeof n > r->len) {
-    r->ok = false;
-    return 0;
-  }
-  memcpy(&n, r->buf + r->off, sizeof n);
-  r->off += sizeof n;
+uint32_t get_u32(const uint8_t *buf, size_t *off) {
+  uint32_t n;
+  memcpy(&n, buf + *off, sizeof n);
+  *off += sizeof n;
   return ntohl(n);
 }
 
-char *get_str(struct Reader *r) {
-  uint32_t len = get_u32(r);
-  if (!r->ok || r->off + len > r->len) {
-    r->ok = false;
-    len = 0;
-  }
+char *get_str(const uint8_t *buf, size_t *off) {
+  uint32_t len = get_u32(buf, off);
   char *s = malloc(len + 1);
-  if (len > 0) {
-    memcpy(s, r->buf + r->off, len);
-    r->off += len;
-  }
+  memcpy(s, buf + *off, len);
   s[len] = '\0';
+  *off += len;
   return s;
-}
-
-struct JobEvent get_job_event(struct Reader *r) {
-  struct JobEvent ev = {};
-  ev.job_id = (int)get_u32(r);
-  ev.state = (enum JobState)get_u32(r);
-  ev.ram = (int)get_u32(r);
-  ev.page_fault_count = (int)get_u32(r);
-  ev.cpu_time = (int)get_u32(r);
-  ev.failure_reason = get_str(r);
-  ev.logs = get_str(r);
-  return ev;
-}
-
-void free_job_event(struct JobEvent *ev) {
-  free((char *)ev->failure_reason);
-  free((char *)ev->logs);
 }
