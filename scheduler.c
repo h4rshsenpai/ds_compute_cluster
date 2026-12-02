@@ -109,6 +109,12 @@ void init_discovery_socket(struct sched_state *st) {
   if (st->discovery_socket == -1) {
     die("[SCHEDULER] failed to create discovery socket");
   }
+  // allow rebinding the port right after a restart
+  int on = 1;
+  if (setsockopt(st->discovery_socket, SOL_SOCKET, SO_REUSEADDR, &on,
+                 sizeof on) != 0) {
+    die("[SCHEDULER] failed to set SO_REUSEADDR on discovery socket");
+  }
   struct sockaddr_in sa = {0};
   sa.sin_family = AF_INET;
   sa.sin_port = htons(9999);

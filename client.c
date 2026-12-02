@@ -3,6 +3,7 @@
 #include "common.h"
 #include "messages.h"
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #define MSG_QUEUE_CAP 64
 #define MAX_TOKENS 64
 #define REQ_BUF_SIZE 4096
+#define USERNAME_MAX 31
 
 struct ClientArgs {
   in_addr_t scheduler_ip;
@@ -24,7 +26,7 @@ struct ClientArgs {
 };
 
 struct ClientState {
-  char *username;
+  char username[USERNAME_MAX + 1]; // empty until set by -user or the prompt
   in_addr_t scheduler_addr;
   in_port_t scheduler_port;
   in_port_t discovery_port;
@@ -99,7 +101,7 @@ static void cmd_login(struct ClientState *st) {
   }
   off = 0;
   if (get_u8(reply.data, &off)) {
-    printf("logged in as %s\n", st->username);
+    printf("Logged in as %s.\n", st->username);
   } else {
     printf("login failed\n");
     st->running = false;
@@ -275,8 +277,7 @@ static void print_help(void) {
          "  submit <file> [-p prio] [-c cores] [-m ram] [-t time] [-g gpu] "
          "[-- args...]\n"
          "  status <job_id>\n"
-         "  logs <job_id>\n"
-         "  follow <job_id>\n"
+         "  logs <job_id> [-f]\n"
          "  cancel <job_id>\n"
          "  nodes\n"
          "  help\n"
@@ -312,24 +313,33 @@ static void handle_command(struct ClientState *st, char *line) {
     return;
   }
 
-  bool takes_id = strcmp(cmd, "status") == 0 || strcmp(cmd, "logs") == 0 ||
-                  strcmp(cmd, "follow") == 0 || strcmp(cmd, "cancel") == 0;
+  int job_id;
+  if (strcmp(cmd, "logs") == 0) {
+    bool follow = ntok == 3 && strcmp(tok[2], "-f") == 0;
+    if (!(ntok == 2 || follow) || !parse_int(tok[1], &job_id)) {
+      printf("usage: logs <job_id> [-f]\n");
+      return;
+    }
+    if (follow) {
+      job_status_cmd(st, LOG_SUBSCRIBE_REQUEST, LOG_SUBSCRIBE_RESPONSE, job_id,
+                     "following", "could not follow");
+    } else {
+      cmd_logs(st, job_id);
+    }
+    return;
+  }
+
+  bool takes_id = strcmp(cmd, "status") == 0 || strcmp(cmd, "cancel") == 0;
   if (!takes_id) {
     printf("unknown command '%s' (try 'help')\n", cmd);
     return;
   }
-  int job_id;
   if (ntok != 2 || !parse_int(tok[1], &job_id)) {
     printf("usage: %s <job_id>\n", cmd);
     return;
   }
   if (strcmp(cmd, "status") == 0) {
     cmd_status(st, job_id);
-  } else if (strcmp(cmd, "logs") == 0) {
-    cmd_logs(st, job_id);
-  } else if (strcmp(cmd, "follow") == 0) {
-    job_status_cmd(st, LOG_SUBSCRIBE_REQUEST, LOG_SUBSCRIBE_RESPONSE, job_id,
-                   "following", "could not follow");
   } else {
     job_status_cmd(st, CANCEL_JOB, CANCEL_JOB_RESPONSE, job_id, "cancelled",
                    "could not cancel");
@@ -405,11 +415,54 @@ bool attempt_discovery(struct ClientState *st) {
   return true;
 }
 
+// 1 to USERNAME_MAX characters from letters, digits, '_', '-' and '.'
+static bool valid_username(const char *s) {
+  size_t len = strlen(s);
+  if (len < 1 || len > USERNAME_MAX) {
+    return false;
+  }
+  for (size_t i = 0; i < len; i++) {
+    if (!isalnum((unsigned char)s[i]) && s[i] != '_' && s[i] != '-' &&
+        s[i] != '.') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ask for a username until a valid one is entered
+static void prompt_username(struct ClientState *st) {
+  char *line = NULL;
+  size_t cap = 0;
+  for (;;) {
+    printf("Username: ");
+    fflush(stdout);
+    if (getline(&line, &cap, stdin) == -1) {
+      die("no username given");
+    }
+    line[strcspn(line, "\r\n")] = '\0';
+    if (valid_username(line)) {
+      strcpy(st->username, line);
+      free(line);
+      return;
+    }
+    printf("Invalid username: use 1-%d letters, digits, '_', '-' or '.'\n",
+           USERNAME_MAX);
+  }
+}
+
 void parse_cli_args(int argc, char **argv, struct ClientState *st) {
-  // TODO
-  (void)argc;
-  (void)argv;
-  st->username = "test";
+  // TODO: scheduler ip/port
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "-user") == 0 && i + 1 < argc) {
+      i++;
+      if (valid_username(argv[i])) {
+        strcpy(st->username, argv[i]);
+      } else {
+        printf("Invalid username '%s', you will be asked for one\n", argv[i]);
+      }
+    }
+  }
   st->scheduler_addr = inet_addr("10.0.0.1");
   st->scheduler_port = htons(4242);
   st->discovery_port = htons(9999);
@@ -503,7 +556,13 @@ int main(int argc, char **argv) {
   if (!init_sched_sock(&state)) {
     die("failed to connect to scheduler\n");
   }
-  printf("connected to scheduler\n");
+  printf("[Client] Connected to Scheduler.\n");
+
+  // with -user we already have a name; otherwise ask. cmd_login (the first
+  // message sent) always uses st->username, so a reconnect can reuse it
+  if (state.username[0] == '\0') {
+    prompt_username(&state);
+  }
 
   run_event_loop(&state);
 }
