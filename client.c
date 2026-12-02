@@ -5,7 +5,7 @@
 #include <sys/socket.h>
 
 void attempt_discovery(in_port_t port) {
-  auto sock = socket(PF_INET, SOCK_DGRAM, 0);
+  auto sock = socket(AF_INET, SOCK_DGRAM, 0);
   int on = 1;
   setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
   uint8_t *buf = malloc(1024);
@@ -13,14 +13,14 @@ void attempt_discovery(in_port_t port) {
 
   struct sockaddr_in addr = {};
   addr.sin_family = AF_INET;
-  addr.sin_port = port;
+  addr.sin_port = htons(port);
   addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
   auto ret = sendto(sock, buf, 1024, 0, (struct sockaddr *)&addr, sizeof addr);
   if (ret == -1) {
     perror(NULL);
     die("discovery failed");
   }
-  printf("sent discovery packet");
+  printf("sent discovery packet %zd\n", ret);
 }
 
 int main(int argc, char **argv) { attempt_discovery(9999); }
