@@ -49,6 +49,7 @@ struct worker_args parse_cli(int argc, char **argv) {
   }
 
   if (arg_idx + 1 < argc) {
+    // TODO: handle gpu = 0
     if (strcmp(argv[arg_idx], "-gpu") == 0) {
       args.gpu = strtol(argv[arg_idx + 1], NULL, 10);
       if (args.gpu == 0) {

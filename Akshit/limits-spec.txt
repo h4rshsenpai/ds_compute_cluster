@@ -1,0 +1,49 @@
+A job is someone else’s code, so the worker has to stop it from using more than it asked for and
+from touching files it shouldn’t. In the child process, before execvp(), do these five things in this
+order:
+1. Give it its own working directory: Create /tmp/osn_job_<JobID> and chdir() into it. If
+the binary arrived as a file (Section 13), put a copy in this directory. For PATH commands
+where nothing was transferred (like /bin/ls), skip the copy, since execvp() finds them by
+name. Then chown() the whole directory to the nobody user (see step 2) so the job process
+can actually use its files.
+2. Drop privileges: Switch to an unprivileged dummy user such as nobody (look it up with
+getpwnam()). Call setgid() first, then setuid(). The job can still run anything everyone
+is allowed to run, like /bin/ls or /usr/bin/python3. But if it tries to write somewhere
+it doesn’t own (your home directory, your Desktop, system files), the OS answers with
+Permission denied. Check the return values. If the switch fails, don’t run the job.
+3. Limit time: Call setrlimit(RLIMIT_CPU, ...) using time (in seconds). This caps CPU
+time; the kernel sends SIGXCPU when the job goes over. A CPU-bound job can hit this and
+the wall-clock deadline below at almost the same moment. Either way, report “Wall-clock
+timeout exceeded”.
+4. Limit memory: Call setrlimit(RLIMIT_AS, ...) using ram, converted from MB to bytes.
+This caps virtual address space.
+5. Guard against fork bombs: Call setrlimit(RLIMIT_NPROC, ...) with a low value, e.g.
+64. Read the note below about shared limits before you pick a number.
+None of this is a full sandbox: there is no chroot, container or system-call filtering. These five
+steps are the whole requirement.
+Only root can switch users, so the worker runs under sudo (sudo ./worker ...). If it isn’t running
+as root, print a clear warning that jobs will run without privilege-dropping (meaning the chown
+in step 1 and all of step 2 get skipped) and keep going. That way you can develop without sudo.
+Strict-TA will test with sudo.
+Only -time and -ram are enforced as OS limits. -cores and -gpu are purely scheduler bookkeeping:
+macOS can’t pin a process to specific cores and has no per-process GPU limit, and nothing gets
+reserved on the machine ahead of time.
+Clean up /tmp/osn_job_<JobID> once the job has finished and all its output has been sent
+(Section 5B). A sensible point to do it is right after the final report goes to the scheduler.
+Things that will bite you:
+• RLIMIT_NPROC counts processes per user, not per job. Every job runs as nobody, so all the
+jobs on a worker share one budget. A job that forks (a shell script that calls a binary, say)
+can fail right away if the limit is too tight. Keep that in mind when you choose the value (64
+is a reasonable starting point), and test with single-process programs. One dummy user for
+all jobs is acceptable for this project.
+• RLIMIT_CPU counts CPU time, not wall-clock time. A job that mostly sleeps can exceed its
+-time wall-clock limit without triggering RLIMIT_CPU. You must also enforce -time as a
+wall-clock deadline in the worker: start a timer when the job begins, and if the job is still
+running after -time seconds of real time, kill it with SIGKILL. The worker knows this was a
+10
+Distributed Compute Cluster
+timeout, so it reports “Wall-clock timeout exceeded” in the crash diagnosis (5E), not a bare
+signal number.
+• macOS ignores RLIMIT_AS. On macOS, the worker must also periodically watch each job’s
+resident memory (using proc_pidinfo()) and SIGKILL it when it goes over ram. So on
+Linux -ram limits address space, while on macOS it limits resident memory.

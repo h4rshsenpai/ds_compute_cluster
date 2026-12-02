@@ -1,5 +1,7 @@
 #include "common.c"
+#include <netinet/in.h>
 #include <string.h>
+#include <sys/socket.h>
 
 constexpr int DISCOVERY_PORT_DEFAULT = 9999;
 
@@ -57,8 +59,30 @@ void print_startup_header(struct scheduler_args args) {
   printf("[SCHEDULER] Listening for incoming connections...");
 }
 
+struct sched_state {
+  int discovery_socket;
+};
+
+void init_discovery_socket(struct sched_state *st) {
+  st->discovery_socket = socket(PF_INET, SOCK_DGRAM, 0);
+  if (st->discovery_socket == -1) {
+    die("[SCHEDULER] failed to create discovery socket");
+  }
+  struct sockaddr_in sa = {0};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(9999);
+  sa.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(st->discovery_socket, (struct sockaddr *)&sa, sizeof sa) != 0) {
+    die("[SCHEDULER] failed to bind discovery socket");
+  }
+  // bind(st->discovery_socket, const struct sockaddr *, socklen_t)
+}
+
 int main(int argc, char **argv) {
   struct scheduler_args args = parse_cli(argc, argv);
 
   print_startup_header(args);
+
+  struct sched_state state = {};
+  init_discovery_socket(&state);
 }
