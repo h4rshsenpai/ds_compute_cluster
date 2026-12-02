@@ -20,6 +20,16 @@ enum MessageType {
   CANCEL_JOB_RESPONSE,
   JOB_EVENT, // scheduler -> client, payload is struct JobEvent
   CLIENT_HEARTBEAT,
+  // worker <-> scheduler
+  WORKER_REGISTER,
+  WORKER_REGISTER_RESPONSE,
+  WORKER_START_JOB,
+  WORKER_JOB_EVENT,
+  KILL_JOB,
+  KILL_JOB_RESPONSE,
+  WORKER_HEARTBEAT,
+  WORKER_HEARTBEAT_RESPONSE,
+  MARK_DRAINING,
 };
 
 struct Message {
@@ -121,4 +131,55 @@ struct CancelJobResponse {
 // client <-> scheduler (no payload)
 struct ClientHeartbeat {
   
+};
+
+
+/* ---------------- WORKER <-> SCHEDULER ---------------- */
+
+// worker -> scheduler
+struct WorkerRegister {
+  int cores;
+  int ram;
+  int gpu;
+};
+
+// scheduler -> worker
+struct WorkerRegisterResponse {
+  int worker_id;
+};
+
+// scheduler -> worker
+struct WorkerStartJob {
+  struct Job job;
+};
+
+// worker -> scheduler, sent on job state changes (started, exited, killed, ...)
+struct WorkerJobEvent {
+  struct JobEvent event;
+};
+
+// scheduler -> worker
+struct KillJob {
+  int job_id;
+};
+
+// worker -> scheduler: false if the job doesn't exist / isn't running / kill failed
+struct KillJobResponse {
+  int job_id;
+  bool status;
+};
+
+// worker -> scheduler, one JobEvent per job running on this worker
+struct WorkerHeartbeat {
+  int worker_id;
+  uint32_t n_events;
+  struct JobEvent *events;
+};
+
+// scheduler -> worker (no payload)
+struct WorkerHeartbeatResponse {
+};
+
+// worker -> scheduler (no payload; worker identified by its connection)
+struct MarkDraining {
 };
